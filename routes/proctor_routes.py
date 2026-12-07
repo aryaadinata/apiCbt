@@ -3,6 +3,7 @@ from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel
 from database import get_db
 from auth import get_current_user
+from realtime_events import notify_exam_state_changed
 
 router = APIRouter(prefix="/api/cbt/proctor", tags=["Proctor"])
 
@@ -56,6 +57,7 @@ def batch_unlock(req: BatchUnlockRequest, current_user: dict = Depends(get_curre
     affected = cursor.rowcount
     db.commit()
     db.close()
+    notify_exam_state_changed("student_unlocked")
 
     return {"success": True, "message": f"Berhasil membuka kunci {affected} siswa.", "unlocked": affected}
 
@@ -123,6 +125,7 @@ def unlock_all_students(current_user: dict = Depends(get_current_user)):
     affected = cursor.rowcount
     db.commit()
     db.close()
+    notify_exam_state_changed("student_unlocked")
 
     return {
         "success": True,

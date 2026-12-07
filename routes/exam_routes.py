@@ -1,12 +1,13 @@
 import random
 import string
 import json
-from typing import List, Optional
+from typing import List, Optional, Union
 from datetime import datetime
 from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel
 from database import get_db
 from auth import get_current_user
+from realtime_events import notify_exam_state_changed
 
 router = APIRouter(prefix="/api/cbt/exams", tags=["Exams"])
 
@@ -15,11 +16,92 @@ def generate_random_token(length=5):
     chars = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
     return "".join(random.choice(chars) for _ in range(length))
 
+
+def _resolve_teacher_int_id(cursor, current_user: dict, raw_teacher_id=None) -> Optional[int]:
+    """
+    Mengambil ID integer guru yang valid untuk disimpan ke kolom INTEGER (created_by / teacher_id).
+    Mencegah error 422 / gagal simpan ketika SIAK mengirim teacher_id berupa string (mis. 'TCH-1001').
+    """
+    for cand in (raw_teacher_id, current_user.get("teacher_id"), current_user.get("id"), current_user.get("sub")):
+        if cand is not None and str(cand).strip().isdigit():
+            return int(str(cand).strip())
+
+    # Fallback cari di cbt_synced_teachers berdasarkan NIP / username / nama
+    nip_or_user = str(current_user.get("nip") or current_user.get("username") or "").strip()
+    t_name = str(current_user.get("name") or "").strip()
+    if nip_or_user or t_name:
+        try:
+            cursor.execute("""
+                SELECT id FROM cbt_synced_teachers
+                WHERE (%s != '' AND (LOWER(COALESCE(nip, '')) = LOWER(%s) OR LOWER(COALESCE(email, '')) = LOWER(%s)))
+                   OR (%s != '' AND LOWER(TRIM(name)) = LOWER(TRIM(%s)))
+                LIMIT 1
+            """, (nip_or_user, nip_or_user, nip_or_user, t_name, t_name))
+            row = cursor.fetchone()
+            if row:
+                return int(row[0])
+        except Exception:
+            pass
+    return None
+
+
+def _is_daily_exam_owner(cursor, exam_row: dict, current_user: dict) -> bool:
+    """
+    Memeriksa apakah guru yang login adalah pemilik/pembuat Ulangan Harian ini.
+    Mencocokkan created_by (int/str terhadap id, teacher_id, sub, dan id guru tersinkron),
+    created_by_name, maupun penugasan pada cbt_exam_subjects.
+    """
+    created_by = exam_row.get("created_by")
+    created_by_name = str(exam_row.get("created_by_name") or "").strip().lower()
+    cur_name = str(current_user.get("name") or "").strip().lower()
+
+    # Jika created_by kosong (data legacy/draft lama), izinkan guru yang memiliki nama/mapel cocok atau umum
+    if created_by is None and not created_by_name:
+        return True
+
+    candidate_ids = set()
+    for cand in (current_user.get("id"), current_user.get("teacher_id"), current_user.get("sub")):
+        if cand is not None and str(cand).strip():
+            candidate_ids.add(str(cand).strip())
+
+    resolved_tid = _resolve_teacher_int_id(cursor, current_user)
+    if resolved_tid is not None:
+        candidate_ids.add(str(resolved_tid))
+
+    if created_by is not None and str(created_by).strip() in candidate_ids:
+        return True
+
+    if created_by_name and cur_name and (
+        created_by_name == cur_name or created_by_name in cur_name or cur_name in created_by_name
+    ):
+        return True
+
+    # Cek juga apakah guru terdaftar sebagai pengampu di cbt_exam_subjects untuk exam_id ini
+    exam_id = exam_row.get("id")
+    if exam_id:
+        try:
+            cursor.execute(
+                "SELECT teacher_id, teacher_name FROM cbt_exam_subjects WHERE exam_id = %s",
+                (exam_id,),
+            )
+            for sr in cursor.fetchall():
+                st_id = sr["teacher_id"]
+                st_name = str(sr["teacher_name"] or "").strip().lower()
+                if st_id is not None and str(st_id).strip() in candidate_ids:
+                    return True
+                if st_name and cur_name and (st_name == cur_name or st_name in cur_name or cur_name in st_name):
+                    return True
+        except Exception:
+            pass
+
+    return False
+
+
 class ExamSubjectInput(BaseModel):
     subject_name: str
-    grade: int = 10
+    grade: Union[int, str] = 10
     teacher_name: Optional[str] = None
-    teacher_id: Optional[int] = None
+    teacher_id: Optional[Union[int, str]] = None
     target_classes: Optional[List[str]] = [] # Target rombel khusus untuk mapel ini (misal: ["XI MIPA 1", "XI MIPA 2"] untuk mapel peminatan)
     duration_minutes: int = 90
     total_questions: int = 0
@@ -29,12 +111,16 @@ class ExamSubjectInput(BaseModel):
     exam_date: Optional[str] = None
     start_time: Optional[str] = None
     end_time: Optional[str] = None
+    randomize_questions: Optional[bool] = True
+    randomize_options: Optional[bool] = True
+    show_score: Optional[bool] = True
+    show_explanation: Optional[bool] = False
 
 class UpdateExamSubjectRequest(BaseModel):
     subject_name: Optional[str] = None
-    grade: Optional[int] = None
+    grade: Optional[Union[int, str]] = None
     teacher_name: Optional[str] = None
-    teacher_id: Optional[int] = None
+    teacher_id: Optional[Union[int, str]] = None
     target_classes: Optional[List[str]] = None
     duration_minutes: Optional[int] = None
     total_questions: Optional[int] = None
@@ -325,7 +411,7 @@ def create_exam(req: CreateExamRequest, current_user: dict = Depends(get_current
     )
 
     classes_json = json.dumps(req.target_classes, ensure_ascii=False)
-    created_by = current_user.get("id")
+    created_by = _resolve_teacher_int_id(cursor, current_user)
     created_by_name = current_user.get("name") or ("Panitia Ujian Sekolah" if is_admin else "Guru")
 
     # Nama mapel ringkasan
@@ -502,20 +588,53 @@ def add_exam_subject(exam_id: int, req: ExamSubjectInput, current_user: dict = D
     cursor = db.cursor()
     status = "ready" if (req.bank_id and req.bank_id > 0) else "pending_questions"
     classes_json = json.dumps(req.target_classes or [], ensure_ascii=False)
+    rand_q_val = 1 if (req.randomize_questions is None or req.randomize_questions) else 0
+    rand_opt_val = 1 if (req.randomize_options is None or req.randomize_options) else 0
+    show_score_val = 1 if (req.show_score is None or req.show_score) else 0
+    show_exp_val = 1 if req.show_explanation else 0
+    resolved_grade = int(req.grade) if str(req.grade).strip().isdigit() else 10
+    resolved_teacher_id = _resolve_teacher_int_id(cursor, current_user, req.teacher_id) if (req.teacher_id is not None or str(current_user.get("role") or "").lower() == "teacher") else None
+    resolved_teacher_name = req.teacher_name or (current_user.get("name") if str(current_user.get("role") or "").lower() == "teacher" else None)
+
     cursor.execute("""
         INSERT INTO cbt_exam_subjects (
             exam_id, subject_name, grade, teacher_id, teacher_name,
             duration_minutes, total_questions, passing_score, max_score,
-            bank_id, exam_date, start_time, end_time, target_classes, status
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            bank_id, exam_date, start_time, end_time,
+            randomize_questions, randomize_options, show_score, show_explanation,
+            target_classes, status
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         RETURNING id
     """, (
-        exam_id, req.subject_name.strip(), req.grade, req.teacher_id, req.teacher_name,
+        exam_id, req.subject_name.strip(), resolved_grade, resolved_teacher_id, resolved_teacher_name,
         req.duration_minutes or 90, req.total_questions or 0, req.passing_score or 75.0,
         req.max_score or 100.0, req.bank_id, req.exam_date, req.start_time, req.end_time,
+        rand_q_val, rand_opt_val, show_score_val, show_exp_val,
         classes_json, status
     ))
     subject_id = cursor.fetchone()[0]
+
+    # Sinkronkan aturan ke bank soal terpilih jika ada
+    if req.bank_id and req.bank_id > 0:
+        cursor.execute("""
+            UPDATE cbt_question_banks
+            SET randomize_questions = ?,
+                randomize_options = ?,
+                show_score = ?,
+                show_explanation = ?,
+                duration_minutes = COALESCE(?, duration_minutes),
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+        """, (rand_q_val, rand_opt_val, show_score_val, show_exp_val, req.duration_minutes, req.bank_id))
+
+    # Sinkronkan ke cbt_exams agar konsisten di halaman Pantau Ujian
+    cursor.execute("""
+        UPDATE cbt_exams
+        SET randomize_questions = ?,
+            randomize_options = ?,
+            show_results = ?
+        WHERE id = ?
+    """, (rand_q_val, rand_opt_val, show_score_val, exam_id))
     
     # Otomatis aktifkan status paket ujian jika sebelumnya masih draft
     cursor.execute("UPDATE cbt_exams SET status = 'active' WHERE id = ? AND status = 'draft'", (exam_id,))
@@ -523,6 +642,7 @@ def add_exam_subject(exam_id: int, req: ExamSubjectInput, current_user: dict = D
 
     db.commit()
     db.close()
+    notify_exam_state_changed("exam_settings_updated", exam_id)
     return {"success": True, "message": f"Mata pelajaran '{req.subject_name}' berhasil ditambahkan ke ujian.", "subject_id": subject_id}
 
 @router.put("/{exam_id}/subjects/{subject_id}")
@@ -546,6 +666,9 @@ def update_exam_subject(exam_id: int, subject_id: int, req: UpdateExamSubjectReq
     show_score_val = 1 if req.show_score is True else (0 if req.show_score is False else current.get("show_score"))
     show_exp_val = 1 if req.show_explanation is True else (0 if req.show_explanation is False else current.get("show_explanation"))
 
+    safe_grade = int(req.grade) if (req.grade is not None and str(req.grade).strip().isdigit()) else None
+    safe_tid = _resolve_teacher_int_id(cursor, current_user, req.teacher_id) if req.teacher_id is not None else None
+
     cursor.execute("""
         UPDATE cbt_exam_subjects
         SET subject_name = COALESCE(?, subject_name),
@@ -568,7 +691,7 @@ def update_exam_subject(exam_id: int, subject_id: int, req: UpdateExamSubjectReq
             status = ?
         WHERE id = ? AND exam_id = ?
     """, (
-        req.subject_name, req.grade, req.teacher_name, req.teacher_id,
+        req.subject_name, safe_grade, req.teacher_name, safe_tid,
         req.duration_minutes, req.total_questions, req.passing_score, req.max_score,
         new_bank_id, req.exam_date, req.start_time, req.end_time,
         rand_q_val, rand_opt_val, show_score_val, show_exp_val,
@@ -593,9 +716,19 @@ def update_exam_subject(exam_id: int, subject_id: int, req: UpdateExamSubjectReq
             req.duration_minutes, req.passing_score, req.max_violations,
             new_bank_id
         ))
+    # Sinkronkan aturan ke tabel cbt_exams agar konsisten dengan modal Pantau Ujian & Lobi Siswa
+    cursor.execute("""
+        UPDATE cbt_exams
+        SET randomize_questions = COALESCE(?, randomize_questions),
+            randomize_options = COALESCE(?, randomize_options),
+            show_results = COALESCE(?, show_results),
+            max_violations = COALESCE(?, max_violations)
+        WHERE id = ?
+    """, (rand_q_val, rand_opt_val, show_score_val, req.max_violations, exam_id))
     _sync_exam_summary_metadata(cursor, exam_id)
     db.commit()
     db.close()
+    notify_exam_state_changed("exam_settings_updated", exam_id)
     return {"success": True, "message": "Pengaturan mata pelajaran berhasil diperbarui!"}
 
 @router.delete("/{exam_id}/subjects/{subject_id}")
@@ -742,39 +875,86 @@ def update_exam_status(exam_id: int, req: UpdateExamStatusRequest, current_user:
     cursor.execute("UPDATE cbt_exams SET status = ? WHERE id = ?", (req.status, exam_id))
     db.commit()
     db.close()
+    notify_exam_state_changed("exam_status_updated", exam_id)
     return {"success": True, "message": f"Status ujian diperbarui menjadi '{req.status}'."}
 
 @router.put("/{exam_id}/anti-cheat")
 def update_exam_anti_cheat(exam_id: int, req: UpdateExamAntiCheatRequest, current_user: dict = Depends(get_current_user)):
     db = get_db()
     cursor = db.cursor()
-    cursor.execute("SELECT id FROM cbt_exams WHERE id = ?", (exam_id,))
-    if not cursor.fetchone():
+    cursor.execute("SELECT id, bank_id FROM cbt_exams WHERE id = ?", (exam_id,))
+    exam_row = cursor.fetchone()
+    if not exam_row:
         db.close()
         raise HTTPException(status_code=404, detail="Ujian tidak ditemukan.")
 
     fields = []
     values = []
+    subj_fields = []
+    subj_values = []
+    bank_fields = []
+    bank_values = []
+
     if req.randomize_questions is not None:
+        v = 1 if req.randomize_questions else 0
         fields.append("randomize_questions = ?")
-        values.append(1 if req.randomize_questions else 0)
+        values.append(v)
+        subj_fields.append("randomize_questions = ?")
+        subj_values.append(v)
+        bank_fields.append("randomize_questions = ?")
+        bank_values.append(v)
     if req.randomize_options is not None:
+        v = 1 if req.randomize_options else 0
         fields.append("randomize_options = ?")
-        values.append(1 if req.randomize_options else 0)
+        values.append(v)
+        subj_fields.append("randomize_options = ?")
+        subj_values.append(v)
+        bank_fields.append("randomize_options = ?")
+        bank_values.append(v)
     if req.show_results is not None:
+        v = 1 if req.show_results else 0
         fields.append("show_results = ?")
-        values.append(1 if req.show_results else 0)
+        values.append(v)
+        subj_fields.append("show_score = ?")
+        subj_values.append(v)
+        bank_fields.append("show_score = ?")
+        bank_values.append(v)
     if req.max_violations is not None:
         fields.append("max_violations = ?")
         values.append(req.max_violations)
+        bank_fields.append("max_violations = ?")
+        bank_values.append(req.max_violations)
 
     if fields:
-        values.append(exam_id)
-        cursor.execute(f"UPDATE cbt_exams SET {', '.join(fields)} WHERE id = ?", tuple(values))
+        cursor.execute(f"UPDATE cbt_exams SET {', '.join(fields)} WHERE id = ?", tuple(values + [exam_id]))
+
+        # Sinkronkan juga ke seluruh cbt_exam_subjects milik ujian ini agar tidak tertimpa saat mulai/submit ujian
+        if subj_fields:
+            cursor.execute(
+                f"UPDATE cbt_exam_subjects SET {', '.join(subj_fields)} WHERE exam_id = ?",
+                tuple(subj_values + [exam_id])
+            )
+
+        # Sinkronkan juga ke seluruh bank soal yang terhubung (baik via cbt_exams.bank_id maupun cbt_exam_subjects.bank_id)
+        if bank_fields:
+            linked_bank_ids = set()
+            if exam_row["bank_id"]:
+                linked_bank_ids.add(exam_row["bank_id"])
+            cursor.execute("SELECT bank_id FROM cbt_exam_subjects WHERE exam_id = ? AND bank_id IS NOT NULL", (exam_id,))
+            for br in cursor.fetchall():
+                if br[0]:
+                    linked_bank_ids.add(br[0])
+            for bid in linked_bank_ids:
+                cursor.execute(
+                    f"UPDATE cbt_question_banks SET {', '.join(bank_fields)}, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    tuple(bank_values + [bid])
+                )
+
         db.commit()
 
     db.close()
-    return {"success": True, "message": "Pengaturan anti-kecurangan berhasil diperbarui!"}
+    notify_exam_state_changed("exam_settings_updated", exam_id)
+    return {"success": True, "message": "Pengaturan pengacakan & tampilan hasil ujian berhasil disinkronkan!"}
 
 def get_or_refresh_token(cursor, exam_row):
     """
@@ -955,6 +1135,7 @@ def refresh_exam_token(exam_id: int, current_user: dict = Depends(get_current_us
     cursor.execute("UPDATE cbt_exams SET previous_token = token, token = ?, token_updated_at = ?, is_token_active = 1 WHERE id = ?", (new_token, now_str, exam_id))
     db.commit()
     db.close()
+    notify_exam_state_changed("token_refreshed", exam_id)
     return {"success": True, "token": new_token, "token_updated_at": now_str}
 
 @router.put("/{exam_id}/token-config")
@@ -993,6 +1174,7 @@ def update_token_config(exam_id: int, req: TokenConfigRequest, current_user: dic
         values.append(exam_id)
         cursor.execute(f"UPDATE cbt_exams SET {', '.join(fields)} WHERE id = ?", tuple(values))
         db.commit()
+        notify_exam_state_changed("token_updated", exam_id)
 
     db.close()
     return {"success": True, "message": "Pengaturan token berhasil diperbarui!"}
@@ -1003,16 +1185,22 @@ def start_exam_session(exam_id: int, req: SessionActionRequest, current_user: di
     db = get_db()
     cursor = db.cursor()
 
-    cursor.execute("SELECT id, exam_type, created_by FROM cbt_exams WHERE id = ?", (exam_id,))
+    cursor.execute("SELECT id, title, exam_type, status, created_by, created_by_name FROM cbt_exams WHERE id = ?", (exam_id,))
     exam_row = cursor.fetchone()
     if not exam_row:
         db.close()
         raise HTTPException(status_code=404, detail="Paket ujian tidak ditemukan.")
 
+    if (exam_row["status"] or "").lower() == "completed":
+        db.close()
+        raise HTTPException(
+            status_code=400,
+            detail=f"Paket ujian '{exam_row['title']}' sudah diselesaikan/dihentikan. Tidak dapat memulai sesi baru."
+        )
+
     exam_type = (exam_row["exam_type"] or "daily").lower()
     role = (current_user.get("role") or "").lower()
     is_admin = role in ("admin", "superadmin", "administrator", "staff")
-    user_id = current_user.get("id")
 
     # Ujian SAS/Sekolah hanya boleh dimulai oleh Admin Pusat
     if exam_type == "sas" and not is_admin:
@@ -1024,7 +1212,7 @@ def start_exam_session(exam_id: int, req: SessionActionRequest, current_user: di
 
     # Ulangan Harian hanya boleh dimulai oleh guru pembuatnya atau Admin
     if exam_type == "daily" and not is_admin:
-        if exam_row["created_by"] and exam_row["created_by"] != user_id:
+        if not _is_daily_exam_owner(cursor, dict(exam_row), current_user):
             db.close()
             raise HTTPException(
                 status_code=403, 
@@ -1040,6 +1228,7 @@ def start_exam_session(exam_id: int, req: SessionActionRequest, current_user: di
         cursor.execute("UPDATE cbt_exams SET status = 'active', is_token_active = 1 WHERE id = ?", (exam_id,))
         db.commit()
         db.close()
+        notify_exam_state_changed("session_started", exam_id)
         return {
             "success": True,
             "message": "Sesi ulangan harian berhasil DIMULAI! Siswa pada kelas sasaran sekarang dapat memasukkan token dan mengerjakan soal.",
@@ -1077,6 +1266,7 @@ def start_exam_session(exam_id: int, req: SessionActionRequest, current_user: di
 
     db.commit()
     db.close()
+    notify_exam_state_changed("session_started", exam_id)
 
     if len(subject_names) == 1:
         msg = f"Sesi ulangan/ujian '{subject_names[0]}' berhasil DIMULAI! Siswa pada kelas sasaran sekarang dapat memasukkan token dan mengerjakan soal."
@@ -1097,7 +1287,7 @@ def stop_exam_session(exam_id: int, req: SessionActionRequest, current_user: dic
     db = get_db()
     cursor = db.cursor()
 
-    cursor.execute("SELECT id, exam_type, created_by FROM cbt_exams WHERE id = ?", (exam_id,))
+    cursor.execute("SELECT id, exam_type, created_by, created_by_name FROM cbt_exams WHERE id = ?", (exam_id,))
     exam_row = cursor.fetchone()
     if not exam_row:
         db.close()
@@ -1106,7 +1296,6 @@ def stop_exam_session(exam_id: int, req: SessionActionRequest, current_user: dic
     exam_type = (exam_row["exam_type"] or "daily").lower()
     role = (current_user.get("role") or "").lower()
     is_admin = role in ("admin", "superadmin", "administrator", "staff")
-    user_id = current_user.get("id")
 
     # Ujian SAS/Sekolah hanya boleh dihentikan oleh Admin Pusat
     if exam_type == "sas" and not is_admin:
@@ -1118,7 +1307,7 @@ def stop_exam_session(exam_id: int, req: SessionActionRequest, current_user: dic
 
     # Ulangan Harian hanya boleh dihentikan oleh guru pembuatnya atau Admin
     if exam_type == "daily" and not is_admin:
-        if exam_row["created_by"] and exam_row["created_by"] != user_id:
+        if not _is_daily_exam_owner(cursor, dict(exam_row), current_user):
             db.close()
             raise HTTPException(
                 status_code=403, 
@@ -1134,6 +1323,7 @@ def stop_exam_session(exam_id: int, req: SessionActionRequest, current_user: dic
         cursor.execute("UPDATE cbt_exams SET status = 'completed', is_token_active = 0 WHERE id = ?", (exam_id,))
         db.commit()
         db.close()
+        notify_exam_state_changed("session_stopped", exam_id)
         return {
             "success": True,
             "message": "Sesi ulangan harian berhasil DIHENTIKAN / DISELESAIKAN.",
@@ -1181,6 +1371,7 @@ def stop_exam_session(exam_id: int, req: SessionActionRequest, current_user: dic
 
     db.commit()
     db.close()
+    notify_exam_state_changed("session_stopped", exam_id)
 
     if len(subject_names) == 1:
         msg = f"Sesi ulangan/ujian '{subject_names[0]}' berhasil dihentikan (Status: {target_status})."
@@ -1326,86 +1517,102 @@ def check_exam_completion_readiness(exam_id: int, current_user: dict = Depends(g
 
 def archive_and_reset_exam_proctoring_setup(cursor, exam_id: int):
     """
-    Mengarsipkan penugasan pengawas ruangan, pengawas cadangan, pengawas terpilih,
-    dan alokasi plotting siswa ke tabel arsip untuk exam_id ini, kemudian mereset (mengosongkan)
-    tabel operasional agar role admin dan guru kembali ke status siaga (standby / reset).
+    Mengarsipkan penugasan pengawas ruangan, pengawas cadangan, dan pengawas terpilih
+    khusus milik exam_id ini ke tabel arsip, kemudian menghapus data operasional exam_id tersebut
+    tanpa mengganggu paket ujian lain yang sedang aktif atau draft.
     """
-    # 1. Arsipkan dan Reset cbt_supervisor_assignments
+    # 1. Arsipkan dan Reset cbt_supervisor_assignments milik exam_id ini
+    cursor.execute("DELETE FROM cbt_supervisor_assignments_archive WHERE exam_id = %s", (exam_id,))
     cursor.execute("""
         INSERT INTO cbt_supervisor_assignments_archive
         (original_id, exam_id, exam_date, room_name, session_name, supervisor1_name, supervisor2_name, supervisor3_name, proctor_name, notes)
         SELECT id, %s, exam_date, room_name, session_name, supervisor1_name, supervisor2_name, supervisor3_name, proctor_name, notes
         FROM cbt_supervisor_assignments
-    """, (exam_id,))
-    cursor.execute("DELETE FROM cbt_supervisor_assignments")
+        WHERE exam_id = %s
+    """, (exam_id, exam_id))
+    cursor.execute("DELETE FROM cbt_supervisor_assignments WHERE exam_id = %s", (exam_id,))
 
-    # 2. Arsipkan dan Reset cbt_backup_supervisors
+    # 2. Arsipkan dan Reset cbt_backup_supervisors milik exam_id ini
+    cursor.execute("DELETE FROM cbt_backup_supervisors_archive WHERE exam_id = %s", (exam_id,))
     cursor.execute("""
         INSERT INTO cbt_backup_supervisors_archive
         (original_id, exam_id, exam_date, session_name, teacher_name, order_num, notes)
         SELECT id, %s, exam_date, session_name, teacher_name, order_num, notes
         FROM cbt_backup_supervisors
-    """, (exam_id,))
-    cursor.execute("DELETE FROM cbt_backup_supervisors")
+        WHERE exam_id = %s
+    """, (exam_id, exam_id))
+    cursor.execute("DELETE FROM cbt_backup_supervisors WHERE exam_id = %s", (exam_id,))
 
-    # 3. Arsipkan dan Reset cbt_selected_supervisors
+    # 3. Arsipkan dan Reset cbt_selected_supervisors milik exam_id ini
+    cursor.execute("DELETE FROM cbt_selected_supervisors_archive WHERE exam_id = %s", (exam_id,))
     cursor.execute("""
         INSERT INTO cbt_selected_supervisors_archive
         (original_id, exam_id, teacher_id, teacher_name, nip, email, assigned_at)
         SELECT id, %s, teacher_id, teacher_name, nip, email, assigned_at
         FROM cbt_selected_supervisors
-    """, (exam_id,))
-    cursor.execute("DELETE FROM cbt_selected_supervisors")
+        WHERE exam_id = %s
+    """, (exam_id, exam_id))
+    cursor.execute("DELETE FROM cbt_selected_supervisors WHERE exam_id = %s", (exam_id,))
 
-    # 4. Arsipkan dan Reset cbt_student_allocations
+    # 4. Arsipkan cbt_student_allocations (reset hanya jika tidak ada paket ujian SAS lain yang masih aktif)
+    cursor.execute("DELETE FROM cbt_student_allocations_archive WHERE exam_id = %s", (exam_id,))
     cursor.execute("""
         INSERT INTO cbt_student_allocations_archive
         (original_id, exam_id, room_id, student_id, student_name, class_name, nisn, room_name, session_name, seat_number)
         SELECT id, %s, room_id, student_id, student_name, class_name, nisn, room_name, session_name, seat_number
         FROM cbt_student_allocations
     """, (exam_id,))
-    cursor.execute("DELETE FROM cbt_student_allocations")
+    cursor.execute("""
+        SELECT COUNT(*) FROM cbt_exams
+        WHERE id != %s AND LOWER(COALESCE(exam_type, 'sas')) = 'sas' AND LOWER(COALESCE(status, '')) = 'active'
+    """, (exam_id,))
+    other_active_sas = cursor.fetchone()[0]
+    if other_active_sas == 0:
+        cursor.execute("DELETE FROM cbt_student_allocations")
 
 
 def restore_exam_proctoring_setup_from_archive(cursor, exam_id: int):
     """
-    Memulihkan kembali penugasan pengawas dan alokasi siswa dari arsip untuk exam_id ini
-    jika paket ujian diaktifkan kembali dan tabel operasional sedang kosong.
+    Memulihkan kembali penugasan pengawas dan alokasi siswa dari arsip khusus untuk exam_id ini
+    jika paket ujian diaktifkan kembali dan tabel operasional milik exam_id ini sedang kosong.
     """
-    # 1. Cek apakah ada arsip pengawas ruangan
-    cursor.execute("SELECT count(*) FROM cbt_supervisor_assignments")
+    # 1. Cek apakah ada arsip pengawas ruangan untuk exam_id ini
+    cursor.execute("SELECT count(*) FROM cbt_supervisor_assignments WHERE exam_id = %s", (exam_id,))
     if cursor.fetchone()[0] == 0:
         cursor.execute("""
             INSERT INTO cbt_supervisor_assignments
-            (exam_date, room_name, session_name, supervisor1_name, supervisor2_name, supervisor3_name, proctor_name, notes)
-            SELECT exam_date, room_name, session_name, supervisor1_name, supervisor2_name, supervisor3_name, proctor_name, notes
+            (exam_id, exam_date, room_name, session_name, supervisor1_name, supervisor2_name, supervisor3_name, proctor_name, notes)
+            SELECT exam_id, exam_date, room_name, session_name, supervisor1_name, supervisor2_name, supervisor3_name, proctor_name, notes
             FROM cbt_supervisor_assignments_archive
             WHERE exam_id = %s
             ORDER BY id ASC
+            ON CONFLICT (exam_id, exam_date, room_name, session_name) DO NOTHING
         """, (exam_id,))
 
-    # 2. Cek apakah ada arsip cadangan
-    cursor.execute("SELECT count(*) FROM cbt_backup_supervisors")
+    # 2. Cek apakah ada arsip cadangan untuk exam_id ini
+    cursor.execute("SELECT count(*) FROM cbt_backup_supervisors WHERE exam_id = %s", (exam_id,))
     if cursor.fetchone()[0] == 0:
         cursor.execute("""
             INSERT INTO cbt_backup_supervisors
-            (exam_date, session_name, teacher_name, order_num, notes)
-            SELECT exam_date, session_name, teacher_name, order_num, notes
+            (exam_id, exam_date, session_name, teacher_name, order_num, notes)
+            SELECT exam_id, exam_date, session_name, teacher_name, order_num, notes
             FROM cbt_backup_supervisors_archive
             WHERE exam_id = %s
             ORDER BY id ASC
+            ON CONFLICT (exam_id, exam_date, session_name, teacher_name) DO NOTHING
         """, (exam_id,))
 
-    # 3. Cek apakah ada arsip pengawas terpilih
-    cursor.execute("SELECT count(*) FROM cbt_selected_supervisors")
+    # 3. Cek apakah ada arsip pengawas terpilih untuk exam_id ini
+    cursor.execute("SELECT count(*) FROM cbt_selected_supervisors WHERE exam_id = %s", (exam_id,))
     if cursor.fetchone()[0] == 0:
         cursor.execute("""
             INSERT INTO cbt_selected_supervisors
-            (teacher_id, teacher_name, nip, email, is_active, assigned_at)
-            SELECT teacher_id, teacher_name, nip, email, 1, COALESCE(assigned_at, CURRENT_TIMESTAMP)
+            (exam_id, teacher_id, teacher_name, nip, email, is_active, assigned_at)
+            SELECT exam_id, teacher_id, teacher_name, nip, email, 1, COALESCE(assigned_at, CURRENT_TIMESTAMP)
             FROM cbt_selected_supervisors_archive
             WHERE exam_id = %s
             ORDER BY id ASC
+            ON CONFLICT (exam_id, teacher_id) DO NOTHING
         """, (exam_id,))
 
     # 4. Cek apakah ada arsip alokasi siswa
@@ -1418,6 +1625,7 @@ def restore_exam_proctoring_setup_from_archive(cursor, exam_id: int):
             FROM cbt_student_allocations_archive
             WHERE exam_id = %s
             ORDER BY id ASC
+            ON CONFLICT (student_id) DO NOTHING
         """, (exam_id,))
 
 
@@ -1436,7 +1644,7 @@ def finish_all_exam_sessions(exam_id: int, current_user: dict = Depends(get_curr
     db = get_db()
     cursor = db.cursor()
 
-    cursor.execute("SELECT id, title, exam_type, created_by FROM cbt_exams WHERE id = ?", (exam_id,))
+    cursor.execute("SELECT id, title, exam_type, created_by, created_by_name FROM cbt_exams WHERE id = ?", (exam_id,))
     exam_row = cursor.fetchone()
     if not exam_row:
         db.close()
@@ -1446,14 +1654,13 @@ def finish_all_exam_sessions(exam_id: int, current_user: dict = Depends(get_curr
     exam_type = (exam_row["exam_type"] or "daily").lower()
     role = (current_user.get("role") or "").lower()
     is_admin = role in ("admin", "superadmin", "administrator", "staff")
-    user_id = current_user.get("id")
 
     if exam_type == "sas" and not is_admin:
         db.close()
         raise HTTPException(status_code=403, detail="Hanya Administrator / Panitia Ujian yang dapat menutup seluruh Ujian Sekolah (SAS).")
 
     if exam_type == "daily" and not is_admin:
-        if exam_row["created_by"] and exam_row["created_by"] != user_id:
+        if not _is_daily_exam_owner(cursor, dict(exam_row), current_user):
             db.close()
             raise HTTPException(status_code=403, detail="Anda hanya dapat menyelesaikan Ulangan Harian yang Anda buat sendiri.")
 
@@ -1486,6 +1693,7 @@ def finish_all_exam_sessions(exam_id: int, current_user: dict = Depends(get_curr
 
     db.commit()
     db.close()
+    notify_exam_state_changed("exam_finished", exam_id)
 
     return {
         "success": True,
@@ -1501,19 +1709,21 @@ def reopen_exam(exam_id: int, current_user: dict = Depends(get_current_user)):
     db = get_db()
     cursor = db.cursor()
 
-    cursor.execute("SELECT id, title, exam_type, created_by FROM cbt_exams WHERE id = ?", (exam_id,))
+    cursor.execute("SELECT id, title, exam_type, created_by, created_by_name FROM cbt_exams WHERE id = ?", (exam_id,))
     exam_row = cursor.fetchone()
     if not exam_row:
         db.close()
         raise HTTPException(status_code=404, detail="Paket ujian tidak ditemukan.")
 
     exam_title = exam_row["title"] or f"Ujian #{exam_id}"
+    exam_type = (exam_row["exam_type"] or "daily").lower()
     role = (current_user.get("role") or "").lower()
     is_admin = role in ("admin", "superadmin", "administrator", "staff")
 
     if not is_admin:
-        db.close()
-        raise HTTPException(status_code=403, detail="Hanya Administrator yang dapat membuka kembali periode ujian.")
+        if exam_type != "daily" or not _is_daily_exam_owner(cursor, dict(exam_row), current_user):
+            db.close()
+            raise HTTPException(status_code=403, detail="Anda hanya dapat mengaktifkan kembali Ulangan Harian yang Anda buat sendiri.")
 
     cursor.execute("""
         UPDATE cbt_exams
@@ -1526,6 +1736,7 @@ def reopen_exam(exam_id: int, current_user: dict = Depends(get_current_user)):
 
     db.commit()
     db.close()
+    notify_exam_state_changed("exam_reopened", exam_id)
 
     return {
         "success": True,
@@ -1646,67 +1857,87 @@ def get_exam_monitoring(exam_id: int, room_name: Optional[str] = None, current_u
                 if c:
                     all_target_classes.add(str(c).strip())
 
-    # Ambil siswa dari kelas sasaran yang belum memulai ujian (status: not_started)
+    # Ambil siswa dari kelas sasaran yang belum memulai ujian (status: logged_in / not_logged_in)
     existing_student_ids = {s.get("student_id") for s in raw_sessions if s.get("student_id")}
 
-    if all_target_classes:
-        is_all_classes = any(c.lower() == "all" for c in all_target_classes)
-        student_query = """
-            SELECT s.id as student_id, s.name as student_name, s.class_name, s.nisn, s.grade,
-                   a.room_name, a.session_name, a.seat_number
-            FROM cbt_synced_students s
-            LEFT JOIN cbt_student_allocations a ON s.id = a.student_id
-            WHERE 1=1
-        """
-        student_params = []
-        if not is_all_classes:
-            student_query += " AND s.class_name = ANY(%s)"
-            student_params.append(list(all_target_classes))
-        elif exam_dict.get("grade"):
-            student_query += " AND s.grade = %s"
-            student_params.append(exam_dict.get("grade"))
+    is_all_classes = (not all_target_classes) or any(c.lower() == "all" for c in all_target_classes)
+    student_query = """
+        SELECT DISTINCT ON (s.id)
+               s.id as student_id, s.name as student_name, s.class_name, s.nisn, s.grade,
+               s.last_login_at, s.last_seen_at, s.last_ip, s.last_device_info, s.last_browser_info,
+               a.room_name, a.session_name, a.seat_number
+        FROM cbt_synced_students s
+        LEFT JOIN cbt_student_allocations a ON s.id = a.student_id
+        WHERE 1=1
+    """
+    student_params = []
+    if not is_all_classes:
+        student_query += " AND s.class_name = ANY(%s)"
+        student_params.append(list(all_target_classes))
+    elif exam_dict.get("grade"):
+        student_query += " AND s.grade = %s"
+        student_params.append(exam_dict.get("grade"))
 
-        if room_name and room_name != "all":
-            student_query += " AND a.room_name = %s"
-            student_params.append(room_name)
+    if room_name and room_name != "all":
+        student_query += " AND a.room_name = %s"
+        student_params.append(room_name)
 
-        student_query += " ORDER BY s.class_name ASC, s.name ASC"
-        cursor.execute(student_query, tuple(student_params))
-        eligible_students = [dict(r) for r in cursor.fetchall()]
+    student_query += " ORDER BY s.id ASC"
+    cursor.execute(student_query, tuple(student_params))
+    eligible_students = [dict(r) for r in cursor.fetchall()]
 
-        active_subj_id = exam_dict.get("active_subject_id") or (raw_subjects[0]["id"] if raw_subjects else None)
+    active_subj_id = exam_dict.get("active_subject_id") or (raw_subjects[0]["id"] if raw_subjects else None)
+    now_dt = datetime.now()
 
-        for st in eligible_students:
-            if st["student_id"] not in existing_student_ids:
-                raw_sessions.append({
-                    "id": None,
-                    "exam_id": exam_id,
-                    "subject_id": active_subj_id,
-                    "student_id": st["student_id"],
-                    "student_name": st["student_name"],
-                    "class_name": st["class_name"],
-                    "nisn": st.get("nisn"),
-                    "seat_number": st.get("seat_number"),
-                    "room_name": st.get("room_name"),
-                    "session_name": st.get("session_name"),
-                    "status": "not_started",
-                    "remaining_seconds": 0,
-                    "total_answered": 0,
-                    "score": None,
-                    "lock_reason": None,
-                    "lock_count": 0,
-                    "unlock_code": None,
-                    "violation_count": 0,
-                    "last_violation_type": None,
-                    "last_violation_time": None,
-                    "is_suspicious": False,
-                    "device_id": None,
-                    "device_info": None,
-                    "browser_info": None,
-                    "ip_address": None,
-                    "ping_ms": None,
-                    "connection_quality": None,
-                })
+    for st in eligible_students:
+        if st["student_id"] not in existing_student_ids:
+            raw_last_login = st.get("last_login_at")
+            raw_last_seen = st.get("last_seen_at")
+            latest_presence = raw_last_seen or raw_last_login
+            has_recent_login = False
+            if latest_presence:
+                try:
+                    if isinstance(latest_presence, str):
+                        latest_dt = datetime.fromisoformat(latest_presence.replace("Z", "+00:00")).replace(tzinfo=None)
+                    else:
+                        latest_dt = latest_presence.replace(tzinfo=None) if getattr(latest_presence, "tzinfo", None) else latest_presence
+                    diff_hours = abs((now_dt - latest_dt).total_seconds()) / 3600.0
+                    if diff_hours <= 12.0 or latest_dt.date() == now_dt.date():
+                        has_recent_login = True
+                except Exception:
+                    has_recent_login = True
+
+            raw_sessions.append({
+                "id": None,
+                "exam_id": exam_id,
+                "subject_id": active_subj_id,
+                "student_id": st["student_id"],
+                "student_name": st["student_name"],
+                "class_name": st["class_name"],
+                "nisn": st.get("nisn"),
+                "seat_number": st.get("seat_number"),
+                "room_name": st.get("room_name"),
+                "session_name": st.get("session_name"),
+                "status": "logged_in" if has_recent_login else "not_logged_in",
+                "last_login_at": raw_last_login.isoformat() if hasattr(raw_last_login, "isoformat") else raw_last_login,
+                "last_seen_at": raw_last_seen.isoformat() if hasattr(raw_last_seen, "isoformat") else raw_last_seen,
+                "remaining_seconds": 0,
+                "total_answered": 0,
+                "score": None,
+                "lock_reason": None,
+                "lock_count": 0,
+                "unlock_code": None,
+                "violation_count": 0,
+                "last_violation_type": None,
+                "last_violation_time": None,
+                "is_suspicious": False,
+                "device_id": None,
+                "device_info": st.get("last_device_info") if has_recent_login else None,
+                "browser_info": st.get("last_browser_info") if has_recent_login else None,
+                "ip_address": st.get("last_ip") if has_recent_login else None,
+                "ping_ms": None,
+                "connection_quality": "standby" if has_recent_login else None,
+            })
 
     raw_sessions.sort(key=lambda x: (x.get("class_name") or "", x.get("student_name") or ""))
 
@@ -1715,10 +1946,12 @@ def get_exam_monitoring(exam_id: int, room_name: Optional[str] = None, current_u
     in_progress_count = 0
     locked_count = 0
     submitted_count = 0
+    logged_in_count = 0
+    not_logged_in_count = 0
     not_started_count = 0
 
     for s in raw_sessions:
-        ex_status = s.get("status") or "not_started"
+        ex_status = s.get("status") or "not_logged_in"
         lock_cnt = s.get("lock_count") or 0
         v_cnt = s.get("violation_count") or 0
 
@@ -1728,8 +1961,8 @@ def get_exam_monitoring(exam_id: int, room_name: Optional[str] = None, current_u
         if is_suspicious:
             suspicious_count += 1
 
-        # Perangkat & Browser default (Hanya jika siswa sudah mulai ujian)
-        if ex_status != "not_started":
+        # Perangkat & Browser default
+        if ex_status in ("in_progress", "locked", "submitted"):
             s["device_info"] = s.get("device_info") or (s.get("device_id") and "Laptop/PC (Windows)") or None
             s["browser_info"] = s.get("browser_info") or None
             s["ip_address"] = s.get("ip_address") or None
@@ -1753,6 +1986,12 @@ def get_exam_monitoring(exam_id: int, room_name: Optional[str] = None, current_u
                 s["connection_quality"] = "offline"
             else:
                 s["connection_quality"] = s.get("connection_quality") or ("stabil" if ping_val < 60 else "sedang" if ping_val < 180 else "lemah")
+        elif ex_status == "logged_in":
+            s["device_info"] = s.get("device_info") or "Perangkat CBT"
+            s["browser_info"] = s.get("browser_info") or None
+            s["ip_address"] = s.get("ip_address") or None
+            s["ping_ms"] = None
+            s["connection_quality"] = "standby"
         else:
             s["device_info"] = None
             s["browser_info"] = None
@@ -1777,7 +2016,11 @@ def get_exam_monitoring(exam_id: int, room_name: Optional[str] = None, current_u
             locked_count += 1
         elif ex_status == "submitted":
             submitted_count += 1
+        elif ex_status == "logged_in":
+            logged_in_count += 1
+            not_started_count += 1
         else:
+            not_logged_in_count += 1
             not_started_count += 1
 
         sessions.append(s)
@@ -1787,6 +2030,8 @@ def get_exam_monitoring(exam_id: int, room_name: Optional[str] = None, current_u
         "in_progress": in_progress_count,
         "locked": locked_count,
         "submitted": submitted_count,
+        "logged_in": logged_in_count,
+        "not_logged_in": not_logged_in_count,
         "not_started": not_started_count,
         "suspicious_count": suspicious_count,
     }
@@ -1828,6 +2073,7 @@ def unlock_student(exam_id: int, req: UnlockStudentRequest, current_user: dict =
     unlocked_count = cursor.rowcount
     db.commit()
     db.close()
+    notify_exam_state_changed("student_unlocked", exam_id)
 
     return {
         "success": True,
@@ -1853,6 +2099,7 @@ def reset_student_device(exam_id: int, req: ResetDeviceRequest, current_user: di
 
     db.commit()
     db.close()
+    notify_exam_state_changed("device_reset", exam_id)
 
     return {
         "success": True,
@@ -1880,6 +2127,7 @@ def force_submit_student(exam_id: int, req: ForceSubmitStudentRequest, current_u
     if affected == 0:
         raise HTTPException(status_code=404, detail="Sesi ujian siswa tidak ditemukan.")
 
+    notify_exam_state_changed("student_force_submitted", exam_id)
     return {
         "success": True,
         "message": "Ujian siswa berhasil dikumpulkan secara paksa."

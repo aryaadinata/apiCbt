@@ -11,6 +11,7 @@ except ImportError:
     docx = None
 from database import get_db
 from auth import get_current_user
+from realtime_events import notify_exam_state_changed
 
 router = APIRouter(prefix="/api/cbt/banks", tags=["Question Banks"])
 
@@ -422,6 +423,8 @@ def update_bank_exam_settings(bank_id: int, req: UpdateBankExamSettingsRequest, 
         db.close()
         raise HTTPException(status_code=404, detail="Bank soal tidak ditemukan.")
 
+    max_vio_val = req.max_violations if req.max_violations is not None else 3
+
     # 1. Update cbt_question_banks
     cursor.execute("""
         UPDATE cbt_question_banks
@@ -441,7 +444,7 @@ def update_bank_exam_settings(bank_id: int, req: UpdateBankExamSettingsRequest, 
         1 if req.show_explanation else 0,
         req.duration_minutes or 90,
         req.passing_score or 75.0,
-        req.max_violations or 3,
+        max_vio_val,
         bank_id
     ))
 
@@ -465,7 +468,7 @@ def update_bank_exam_settings(bank_id: int, req: UpdateBankExamSettingsRequest, 
         bank_id
     ))
 
-    # 3. Jika ini ujian mandiri (daily exam) yang terhubung langsung di cbt_exams.bank_id, update cbt_exams juga
+    # 3. Sinkronkan juga ke cbt_exams (baik yang terhubung langsung lewat bank_id maupun lewat cbt_exam_subjects)
     cursor.execute("""
         UPDATE cbt_exams
         SET randomize_questions = ?,
@@ -473,16 +476,19 @@ def update_bank_exam_settings(bank_id: int, req: UpdateBankExamSettingsRequest, 
             show_results = ?,
             max_violations = ?
         WHERE bank_id = ?
+           OR id IN (SELECT exam_id FROM cbt_exam_subjects WHERE bank_id = ?)
     """, (
         1 if req.randomize_questions else 0,
         1 if req.randomize_options else 0,
         1 if req.show_score else 0,
-        req.max_violations or 3,
+        max_vio_val,
+        bank_id,
         bank_id
     ))
 
     db.commit()
     db.close()
+    notify_exam_state_changed("exam_settings_updated")
 
     return {
         "success": True,
@@ -623,26 +629,54 @@ def save_batch_questions(bank_id: int, questions: List[QuestionItem], current_us
 
 @router.post("/upload-image")
 async def upload_question_image(file: UploadFile = File(...), current_user: dict = Depends(get_current_user)):
-    """Upload gambar pendukung soal CBT"""
-    valid_extensions = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg")
-    ext = os.path.splitext(file.filename)[1].lower()
+    """Upload gambar pendukung soal CBT (hanya Guru/Admin, tanpa SVG, maks 5 MB, terverifikasi raster)."""
+    role = str(current_user.get("role") or "").strip().lower()
+    if role not in ("admin", "superadmin", "administrator", "staff", "teacher", "guru"):
+        raise HTTPException(status_code=403, detail="Akses ditolak. Hanya Guru atau Administrator yang dapat mengunggah gambar soal.")
+
+    valid_extensions = (".png", ".jpg", ".jpeg", ".gif", ".webp")
+    ext = os.path.splitext(file.filename or "")[1].lower()
     if ext not in valid_extensions:
-        raise HTTPException(status_code=400, detail="Format file gambar harus berupa PNG, JPG, JPEG, GIF, WEBP, atau SVG.")
-    
+        raise HTTPException(status_code=400, detail="Format file gambar harus berupa PNG, JPG, JPEG, GIF, atau WEBP (SVG tidak diizinkan demi keamanan).")
+
+    content = await file.read()
+    max_bytes = 5 * 1024 * 1024
+    if not content:
+        raise HTTPException(status_code=400, detail="Berkas gambar kosong.")
+    if len(content) > max_bytes:
+        raise HTTPException(status_code=413, detail="Ukuran gambar melebihi batas maksimum 5 MB.")
+
+    # Validasi signature/header gambar raster agar file non-gambar tidak dapat menyamar
+    try:
+        from PIL import Image
+        import io as _io
+        with Image.open(_io.BytesIO(content)) as img:
+            img.verify()
+    except ImportError:
+        magic_ok = (
+            content.startswith(b"\x89PNG\r\n\x1a\n")
+            or content.startswith(b"\xff\xd8\xff")
+            or content.startswith((b"GIF87a", b"GIF89a"))
+            or (content.startswith(b"RIFF") and content[8:12] == b"WEBP")
+        )
+        if not magic_ok:
+            raise HTTPException(status_code=400, detail="Isi berkas bukan gambar raster yang valid.")
+    except Exception:
+        raise HTTPException(status_code=400, detail="Isi berkas gambar rusak atau bukan format gambar yang valid.")
+
     unique_name = f"q_{uuid.uuid4().hex[:12]}{ext}"
     file_path = os.path.join(UPLOAD_DIR, unique_name)
     try:
         with open(file_path, "wb") as f:
-            content = await file.read()
             f.write(content)
-            
+
         return {
             "success": True,
             "image_url": f"/static/uploads/{unique_name}",
             "filename": unique_name
         }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Gagal mengunggah gambar: {str(e)}")
+    except Exception:
+        raise HTTPException(status_code=500, detail="Gagal menyimpan gambar soal ke server.")
 
 @router.post("/{bank_id}/questions")
 def add_single_question(bank_id: int, q: QuestionItem, current_user: dict = Depends(get_current_user)):

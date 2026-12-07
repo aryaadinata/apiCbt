@@ -1,11 +1,14 @@
+import csv
+import io
 import random
 import re
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from typing import List, Optional
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, UploadFile, File, Form
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from database import get_db
-from auth import get_current_user
+from auth import get_current_user, require_admin
 
 def clean_academic_titles(name: str) -> str:
     if not name:
@@ -97,6 +100,7 @@ class SessionRequest(BaseModel):
 
 class SupervisorAssignmentRequest(BaseModel):
     id: Optional[int] = None
+    exam_id: Optional[int] = None
     exam_date: str
     room_name: str
     session_name: str
@@ -108,13 +112,26 @@ class SupervisorAssignmentRequest(BaseModel):
 
 class BackupSupervisorRequest(BaseModel):
     id: Optional[int] = None
+    exam_id: Optional[int] = None
     exam_date: str
     session_name: str
     teacher_name: str
     order_num: int = 1
     notes: Optional[str] = None
 
+class SupervisorExclusionItem(BaseModel):
+    teacher_name: str
+    rule_type: str = "date"  # "date" | "day"
+    exam_date: Optional[str] = None
+    day_of_week: Optional[str] = None
+    session_name: str = "ALL"  # "ALL" atau nama sesi spesifik
+    reason: Optional[str] = None
+
+class SupervisorExclusionCreateRequest(SupervisorExclusionItem):
+    exam_id: Optional[int] = None
+
 class AutoAssignSupervisorsRequest(BaseModel):
+    exam_id: Optional[int] = None
     exam_dates: Optional[List[str]] = None
     supervisors_per_room: int = 2 # 1, 2, or 3
     backup_count_per_session: int = 1 # 0, 1, 2, or 3
@@ -122,6 +139,10 @@ class AutoAssignSupervisorsRequest(BaseModel):
     selected_teachers: Optional[List[str]] = None
     proctors_pool: Optional[List[str]] = None
     replace_existing: bool = True
+    exclusions: Optional[List[SupervisorExclusionItem]] = None
+    use_saved_exclusions: bool = True
+    adjust_by_participants: bool = True
+    single_supervisor_max_participants: int = 20
 
 class SasMatrixRequest(BaseModel):
     exam_date: str
@@ -135,12 +156,128 @@ class SasMatrixRequest(BaseModel):
     end_time: str = "09:00"
 
 class ToggleSupervisorRequest(BaseModel):
+    exam_id: Optional[int] = None
     teacher_id: int
     is_supervisor: bool
 
 class BatchSupervisorsRequest(BaseModel):
+    exam_id: Optional[int] = None
     teacher_ids: Optional[List[int]] = None
     action: str = "set_selected" # "set_selected" | "set_all" | "clear_all"
+
+
+_ID_WEEKDAYS = ("Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu")
+_ID_WEEKDAY_MAP = {
+    "senin": "Senin", "monday": "Senin", "mon": "Senin",
+    "selasa": "Selasa", "tuesday": "Selasa", "tue": "Selasa",
+    "rabu": "Rabu", "wednesday": "Rabu", "wed": "Rabu",
+    "kamis": "Kamis", "thursday": "Kamis", "thu": "Kamis",
+    "jumat": "Jumat", "jum'at": "Jumat", "friday": "Jumat", "fri": "Jumat",
+    "sabtu": "Sabtu", "saturday": "Sabtu", "sat": "Sabtu",
+    "minggu": "Minggu", "ahad": "Minggu", "sunday": "Minggu", "sun": "Minggu",
+}
+
+
+def _date_to_id_weekday(date_str: str) -> str:
+    try:
+        d = datetime.strptime(str(date_str)[:10], "%Y-%m-%d").date()
+        return _ID_WEEKDAYS[d.weekday()]
+    except Exception:
+        return ""
+
+
+def _norm_id_weekday(val: Optional[str]) -> str:
+    if not val:
+        return ""
+    return _ID_WEEKDAY_MAP.get(val.strip().lower(), "")
+
+
+_NO_EXAM_PACKAGE_MSG = (
+    "Belum ada Paket Ujian Sekolah (Aktif atau Draft) yang tersedia. "
+    "Silakan buat paket ujian terlebih dahulu pada menu 'Ujian' sebelum menentukan pengawas atau mengatur jadwal pengawas."
+)
+
+
+def _list_manageable_exam_packages(cursor) -> list[dict]:
+    """Mengambil daftar paket ujian sekolah (SAS) berstatus active/draft yang dapat diatur pengawas & jadwalnya."""
+    cursor.execute("""
+        SELECT id, title, exam_type, status, start_date, end_date, created_at
+        FROM cbt_exams
+        WHERE LOWER(COALESCE(exam_type, 'sas')) = 'sas'
+          AND LOWER(COALESCE(status, 'draft')) IN ('active', 'draft')
+        ORDER BY CASE LOWER(COALESCE(status, 'draft')) WHEN 'active' THEN 1 ELSE 2 END, id DESC
+    """)
+    return [dict(r) for r in cursor.fetchall()]
+
+
+def _resolve_target_exam(cursor, exam_id: Optional[int], require_manageable: bool = True) -> tuple[Optional[dict], list[dict]]:
+    """
+    Memilih paket ujian target:
+    - Jika exam_id dikirim, validasi keberadaannya di cbt_exams.
+    - Jika exam_id tidak dikirim, otomatis pilih paket active/draft terbaru (atau None jika belum ada).
+    """
+    packages = _list_manageable_exam_packages(cursor)
+    if exam_id is not None:
+        cursor.execute(
+            "SELECT id, title, exam_type, status, start_date, end_date, created_at FROM cbt_exams WHERE id = %s",
+            (exam_id,),
+        )
+        row = cursor.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Paket ujian tidak ditemukan.")
+        exam = dict(row)
+        if require_manageable:
+            if (exam.get("exam_type") or "sas").lower() != "sas":
+                raise HTTPException(
+                    status_code=400,
+                    detail="Penetapan dan penjadwalan pengawas hanya berlaku untuk Paket Ujian Sekolah (SAS)."
+                )
+            if (exam.get("status") or "").lower() not in ("active", "draft"):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Paket ujian '{exam['title']}' sudah berstatus selesai/arsip dan tidak dapat diubah jadwal pengawasnya."
+                )
+        return exam, packages
+    return (packages[0] if packages else None), packages
+
+
+def _require_target_exam(cursor, exam_id: Optional[int]) -> dict:
+    exam, _ = _resolve_target_exam(cursor, exam_id, require_manageable=True)
+    if not exam:
+        raise HTTPException(status_code=400, detail=_NO_EXAM_PACKAGE_MSG)
+    return exam
+
+
+def _get_exam_available_dates(cursor, exam: dict) -> list[str]:
+    """Mengambil daftar tanggal ujian khusus milik paket ujian ini (mapel, jadwal pengawas, dan rentang start..end)."""
+    eid = exam["id"]
+    cursor.execute("""
+        SELECT DISTINCT exam_date FROM (
+            SELECT exam_date FROM cbt_exam_subjects WHERE exam_id = %s AND exam_date IS NOT NULL AND exam_date != ''
+            UNION
+            SELECT exam_date FROM cbt_supervisor_assignments WHERE exam_id = %s AND exam_date IS NOT NULL AND exam_date != ''
+            UNION
+            SELECT exam_date FROM cbt_backup_supervisors WHERE exam_id = %s AND exam_date IS NOT NULL AND exam_date != ''
+        ) AS sub
+        ORDER BY exam_date ASC
+    """, (eid, eid, eid))
+    dates = {str(r[0])[:10] for r in cursor.fetchall() if r[0]}
+    s_raw = _parse_import_date(exam.get("start_date"))
+    e_raw = _parse_import_date(exam.get("end_date"))
+    if s_raw and e_raw:
+        try:
+            sd = datetime.strptime(s_raw, "%Y-%m-%d").date()
+            ed = datetime.strptime(e_raw, "%Y-%m-%d").date()
+            if sd <= ed and (ed - sd).days <= 31:
+                cur_d = sd
+                while cur_d <= ed:
+                    dates.add(cur_d.strftime("%Y-%m-%d"))
+                    cur_d += timedelta(days=1)
+        except Exception:
+            pass
+    elif s_raw:
+        dates.add(s_raw)
+    return sorted(dates)
 
 @router.get("/overview")
 def get_schedule_overview(current_user: dict = Depends(get_current_user)):
@@ -707,22 +844,25 @@ def get_my_schedule(
         "email": current_user.get("email") or "-",
     }
 
-    # 2. Cek apakah guru terdaftar di cbt_selected_supervisors
+    # 2. Cek apakah guru terdaftar di cbt_selected_supervisors pada paket ujian yang sedang AKTIF
     sel_checks = []
     sel_params = []
     for n in matched_names:
         sel_checks.append("""
-            (teacher_name IS NOT NULL AND TRIM(teacher_name) != '' AND (
-                LOWER(TRIM(teacher_name)) = LOWER(TRIM(%s))
-                OR LOWER(TRIM(%s)) LIKE CONCAT('%%', LOWER(TRIM(teacher_name)), '%%')
-                OR LOWER(TRIM(teacher_name)) LIKE CONCAT('%%', LOWER(TRIM(%s)), '%%')
+            (s.teacher_name IS NOT NULL AND TRIM(s.teacher_name) != '' AND (
+                LOWER(TRIM(s.teacher_name)) = LOWER(TRIM(%s))
+                OR LOWER(TRIM(%s)) LIKE CONCAT('%%', LOWER(TRIM(s.teacher_name)), '%%')
+                OR LOWER(TRIM(s.teacher_name)) LIKE CONCAT('%%', LOWER(TRIM(%s)), '%%')
             ))
         """)
         sel_params.extend([n, n, n])
     where_sel = " OR ".join(sel_checks) if sel_checks else "1=0"
     cursor.execute(f"""
-        SELECT is_active, nip, email FROM cbt_selected_supervisors 
-        WHERE {where_sel}
+        SELECT s.is_active, s.nip, s.email
+        FROM cbt_selected_supervisors s
+        JOIN cbt_exams e ON s.exam_id = e.id
+        WHERE LOWER(COALESCE(e.status, '')) = 'active'
+          AND ({where_sel})
         LIMIT 1
     """, tuple(sel_params))
     row_sel = cursor.fetchone()
@@ -735,48 +875,52 @@ def get_my_schedule(
     cursor.execute("SELECT id, session_name, start_time, end_time FROM cbt_sessions")
     sessions_map = {s["session_name"]: dict(s) for s in cursor.fetchall()}
 
-    # 4. Ambil jadwal penugasan ruang
+    # 4. Ambil jadwal penugasan ruang pada paket ujian AKTIF
     col_checks = []
     col_params = []
     for n in matched_names:
         for col in ["supervisor1_name", "supervisor2_name", "supervisor3_name", "proctor_name"]:
             col_checks.append(f"""
-                ({col} IS NOT NULL AND TRIM({col}) != '' AND (
-                    LOWER(TRIM({col})) = LOWER(TRIM(%s))
-                    OR LOWER(TRIM(%s)) LIKE CONCAT('%%', LOWER(TRIM({col})), '%%')
-                    OR LOWER(TRIM({col})) LIKE CONCAT('%%', LOWER(TRIM(%s)), '%%')
+                (a.{col} IS NOT NULL AND TRIM(a.{col}) != '' AND (
+                    LOWER(TRIM(a.{col})) = LOWER(TRIM(%s))
+                    OR LOWER(TRIM(%s)) LIKE CONCAT('%%', LOWER(TRIM(a.{col})), '%%')
+                    OR LOWER(TRIM(a.{col})) LIKE CONCAT('%%', LOWER(TRIM(%s)), '%%')
                 ))
             """)
             col_params.extend([n, n, n])
     where_assign = " OR ".join(col_checks) if col_checks else "1=0"
     cursor.execute(f"""
-        SELECT id, exam_date, room_name, session_name, 
-               supervisor1_name, supervisor2_name, supervisor3_name, 
-               proctor_name, notes, created_at
-        FROM cbt_supervisor_assignments
-        WHERE {where_assign}
-        ORDER BY exam_date ASC, session_name ASC, room_name ASC
+        SELECT a.id, a.exam_id, e.title AS exam_title, a.exam_date, a.room_name, a.session_name, 
+               a.supervisor1_name, a.supervisor2_name, a.supervisor3_name, 
+               a.proctor_name, a.notes, a.created_at
+        FROM cbt_supervisor_assignments a
+        JOIN cbt_exams e ON a.exam_id = e.id
+        WHERE LOWER(COALESCE(e.status, '')) = 'active'
+          AND ({where_assign})
+        ORDER BY a.exam_date ASC, a.session_name ASC, a.room_name ASC
     """, tuple(col_params))
     raw_assignments = [dict(r) for r in cursor.fetchall()]
 
-    # 5. Ambil jadwal pengawas cadangan
+    # 5. Ambil jadwal pengawas cadangan pada paket ujian AKTIF
     back_checks = []
     back_params = []
     for n in matched_names:
         back_checks.append("""
-            (teacher_name IS NOT NULL AND TRIM(teacher_name) != '' AND (
-                LOWER(TRIM(teacher_name)) = LOWER(TRIM(%s))
-                OR LOWER(TRIM(%s)) LIKE CONCAT('%%', LOWER(TRIM(teacher_name)), '%%')
-                OR LOWER(TRIM(teacher_name)) LIKE CONCAT('%%', LOWER(TRIM(%s)), '%%')
+            (b.teacher_name IS NOT NULL AND TRIM(b.teacher_name) != '' AND (
+                LOWER(TRIM(b.teacher_name)) = LOWER(TRIM(%s))
+                OR LOWER(TRIM(%s)) LIKE CONCAT('%%', LOWER(TRIM(b.teacher_name)), '%%')
+                OR LOWER(TRIM(b.teacher_name)) LIKE CONCAT('%%', LOWER(TRIM(%s)), '%%')
             ))
         """)
         back_params.extend([n, n, n])
     where_back = " OR ".join(back_checks) if back_checks else "1=0"
     cursor.execute(f"""
-        SELECT id, exam_date, session_name, teacher_name, order_num, notes, created_at
-        FROM cbt_backup_supervisors
-        WHERE {where_back}
-        ORDER BY exam_date ASC, session_name ASC, order_num ASC
+        SELECT b.id, b.exam_id, e.title AS exam_title, b.exam_date, b.session_name, b.teacher_name, b.order_num, b.notes, b.created_at
+        FROM cbt_backup_supervisors b
+        JOIN cbt_exams e ON b.exam_id = e.id
+        WHERE LOWER(COALESCE(e.status, '')) = 'active'
+          AND ({where_back})
+        ORDER BY b.exam_date ASC, b.session_name ASC, b.order_num ASC
     """, tuple(back_params))
     raw_backups = [dict(r) for r in cursor.fetchall()]
 
@@ -960,10 +1104,12 @@ def get_my_schedule(
     all_supervisors = []
     if is_admin:
         cursor.execute("""
-            SELECT DISTINCT t.name, t.nip,
-                   COALESCE(s.is_active, 0) as is_supervisor
+            SELECT t.name, t.nip,
+                   MAX(CASE WHEN LOWER(COALESCE(e.status, '')) = 'active' AND s.is_active = 1 THEN 1 ELSE 0 END) as is_supervisor
             FROM cbt_synced_teachers t
             LEFT JOIN cbt_selected_supervisors s ON LOWER(TRIM(t.name)) = LOWER(TRIM(s.teacher_name))
+            LEFT JOIN cbt_exams e ON s.exam_id = e.id
+            GROUP BY t.name, t.nip
             ORDER BY t.name ASC
         """)
         all_supervisors = [dict(r) for r in cursor.fetchall()]
@@ -992,73 +1138,90 @@ def get_my_schedule(
     }
 
 # -------------------------------------------------------------
-# 4. PENUGASAN PENGAWAS & PROKTOR RUANGAN + PENGAWAS CADANGAN
+# 4. PENUGASAN PENGAWAS & PROKTOR RUANGAN + PENGAWAS CADANGAN (TERIKAT PAKET UJIAN)
 # -------------------------------------------------------------
 @router.get("/supervisors")
-def list_supervisors(current_user: dict = Depends(get_current_user)):
+def list_supervisors(
+    exam_id: Optional[int] = None,
+    current_user: dict = Depends(get_current_user),
+):
     db = get_db()
-    cursor = db.cursor()
+    try:
+        cursor = db.cursor()
+        target_exam, exam_packages = _resolve_target_exam(cursor, exam_id, require_manageable=False)
 
-    # 1. Jadwal Pengawas Ruangan
-    cursor.execute("SELECT * FROM cbt_supervisor_assignments ORDER BY exam_date ASC, session_name ASC, room_name ASC")
-    assignments = [dict(row) for row in cursor.fetchall()]
+        # Master Guru, Ruang, Sesi
+        cursor.execute("SELECT id, name, nip, email FROM cbt_synced_teachers ORDER BY name ASC")
+        teachers = [dict(row) for row in cursor.fetchall()]
 
-    # 2. Pengawas Cadangan (Standby)
-    cursor.execute("SELECT * FROM cbt_backup_supervisors ORDER BY exam_date ASC, session_name ASC, order_num ASC")
-    backups = [dict(row) for row in cursor.fetchall()]
+        cursor.execute("SELECT id, name, capacity, location FROM cbt_rooms ORDER BY name ASC")
+        rooms = [dict(row) for row in cursor.fetchall()]
 
-    # 3. Daftar Guru Aktif dari Database
-    cursor.execute("SELECT id, name, nip, email FROM cbt_synced_teachers ORDER BY name ASC")
-    teachers = [dict(row) for row in cursor.fetchall()]
+        cursor.execute("SELECT id, session_name, start_time, end_time FROM cbt_sessions ORDER BY start_time ASC")
+        sessions = [dict(row) for row in cursor.fetchall()]
 
-    # 4. Rekap Beban Mengawas per Guru
-    duty_counts = {}
-    for a in assignments:
-        for s_field in ["supervisor1_name", "supervisor2_name", "supervisor3_name"]:
-            name = a.get(s_field)
-            if name and name.strip() and name != "-":
-                duty_counts[name] = duty_counts.get(name, 0) + 1
-    for b in backups:
-        name = b.get("teacher_name")
-        if name and name.strip():
-            duty_counts[name] = duty_counts.get(name, 0) + 1
+        assignments = []
+        backups = []
+        selected_supervisors = []
+        exclusions = []
+        dates = []
+        duty_counts = {}
 
-    # 5. Master Ruangan
-    cursor.execute("SELECT id, name, capacity, location FROM cbt_rooms ORDER BY name ASC")
-    rooms = [dict(row) for row in cursor.fetchall()]
+        if target_exam is not None:
+            eid = target_exam["id"]
+            cursor.execute(
+                "SELECT * FROM cbt_supervisor_assignments WHERE exam_id = %s ORDER BY exam_date ASC, session_name ASC, room_name ASC",
+                (eid,),
+            )
+            assignments = [dict(row) for row in cursor.fetchall()]
 
-    # 6. Master Sesi
-    cursor.execute("SELECT id, session_name, start_time, end_time FROM cbt_sessions ORDER BY start_time ASC")
-    sessions = [dict(row) for row in cursor.fetchall()]
+            cursor.execute(
+                "SELECT * FROM cbt_backup_supervisors WHERE exam_id = %s ORDER BY exam_date ASC, session_name ASC, order_num ASC",
+                (eid,),
+            )
+            backups = [dict(row) for row in cursor.fetchall()]
 
-    # 7. Guru yang Ditetapkan Sebagai Pengawas Ujian
-    cursor.execute("SELECT teacher_id, teacher_name, nip FROM cbt_selected_supervisors WHERE is_active = 1 ORDER BY teacher_name ASC")
-    selected_supervisors = [dict(row) for row in cursor.fetchall()]
+            for a in assignments:
+                for s_field in ["supervisor1_name", "supervisor2_name", "supervisor3_name"]:
+                    name = a.get(s_field)
+                    if name and name.strip() and name != "-":
+                        duty_counts[name] = duty_counts.get(name, 0) + 1
+            for b in backups:
+                name = b.get("teacher_name")
+                if name and name.strip():
+                    duty_counts[name] = duty_counts.get(name, 0) + 1
 
-    # 8. Daftar Tanggal Ujian yang Tersedia
-    cursor.execute("""
-        SELECT DISTINCT exam_date FROM (
-            SELECT exam_date FROM cbt_supervisor_assignments
-            UNION
-            SELECT exam_date FROM cbt_backup_supervisors
-            UNION
-            SELECT exam_date FROM cbt_sas_schedules
-            UNION
-            SELECT exam_date FROM cbt_exam_subjects WHERE exam_date IS NOT NULL
-        ) AS sub WHERE exam_date IS NOT NULL AND exam_date != ''
-        ORDER BY exam_date ASC
-    """)
-    dates = [r[0] for r in cursor.fetchall()]
+            cursor.execute(
+                "SELECT teacher_id, teacher_name, nip FROM cbt_selected_supervisors WHERE exam_id = %s AND is_active = 1 ORDER BY teacher_name ASC",
+                (eid,),
+            )
+            selected_supervisors = [dict(row) for row in cursor.fetchall()]
 
-    # 9. Cek apakah ada paket ujian SAS/sekolah yang sedang aktif
-    cursor.execute("SELECT COUNT(*) FROM cbt_exams WHERE LOWER(COALESCE(exam_type, 'sas')) = 'sas' AND status = 'active'")
-    row_active_sas = cursor.fetchone()
-    active_sas_count = row_active_sas[0] if row_active_sas else 0
-    is_exam_completed = (active_sas_count == 0)
+            cursor.execute(
+                """
+                SELECT id, exam_id, teacher_name, rule_type, exam_date, day_of_week, session_name, reason, created_at
+                FROM cbt_supervisor_exclusions
+                WHERE exam_id = %s
+                ORDER BY id DESC
+                """,
+                (eid,),
+            )
+            exclusions = [dict(row) for row in cursor.fetchall()]
 
-    db.close()
+            dates = _get_exam_available_dates(cursor, target_exam)
+
+        cursor.execute("SELECT COUNT(*) FROM cbt_exams WHERE LOWER(COALESCE(exam_type, 'sas')) = 'sas' AND status = 'active'")
+        row_active_sas = cursor.fetchone()
+        active_sas_count = row_active_sas[0] if row_active_sas else 0
+        is_exam_completed = (active_sas_count == 0)
+    finally:
+        db.close()
+
     return {
         "success": True,
+        "has_exam_package": target_exam is not None,
+        "selected_exam": target_exam,
+        "exam_packages": exam_packages,
         "is_exam_completed": is_exam_completed,
         "assignments": assignments,
         "backups": backups,
@@ -1067,7 +1230,8 @@ def list_supervisors(current_user: dict = Depends(get_current_user)):
         "rooms": rooms,
         "sessions": sessions,
         "selected_supervisors": selected_supervisors,
-        "available_dates": dates
+        "exclusions": exclusions,
+        "available_dates": dates,
     }
 
 @router.get("/supervisors/archives")
@@ -1152,231 +1316,1256 @@ def get_supervisor_archive_detail(exam_id: int, current_user: dict = Depends(get
     }
 
 # -------------------------------------------------------------
-# 4b. MANAJEMEN PENGAWAS UJIAN (PILIHAN DARI DATA GURU SIAK)
+# 4b. MANAJEMEN PENGAWAS UJIAN (TERIKAT PAKET UJIAN)
 # -------------------------------------------------------------
 @router.get("/supervisors/candidates")
-def list_supervisor_candidates(current_user: dict = Depends(get_current_user)):
-    """Mengambil daftar seluruh guru dari SIAK beserta status apakah dipilih sebagai pengawas ujian"""
+def list_supervisor_candidates(
+    exam_id: Optional[int] = None,
+    current_user: dict = Depends(get_current_user),
+):
+    """Mengambil daftar seluruh guru dari SIAK beserta status pengawas untuk paket ujian tertentu."""
     db = get_db()
-    cursor = db.cursor()
+    try:
+        cursor = db.cursor()
+        target_exam, exam_packages = _resolve_target_exam(cursor, exam_id, require_manageable=False)
 
-    # Tabel cbt_selected_supervisors sudah diinisialisasi di database.py
+        if target_exam is None:
+            return {
+                "success": True,
+                "has_exam_package": False,
+                "selected_exam": None,
+                "exam_packages": exam_packages,
+                "total": 0,
+                "total_supervisors": 0,
+                "total_non_supervisors": 0,
+                "teachers": [],
+            }
 
-    cursor.execute("""
-        SELECT 
-            t.id, 
-            t.nip, 
-            t.name, 
-            t.email, 
-            t.synced_at,
-            CASE WHEN s.id IS NOT NULL AND s.is_active = 1 THEN 1 ELSE 0 END as is_supervisor,
-            s.assigned_at,
-            (
-                SELECT COUNT(*) FROM cbt_supervisor_assignments a 
-                WHERE a.supervisor1_name = t.name 
-                   OR a.supervisor2_name = t.name 
-                   OR a.supervisor3_name = t.name
-            ) as duty_count,
-            (
-                SELECT COUNT(*) FROM cbt_backup_supervisors b 
-                WHERE b.teacher_name = t.name
-            ) as backup_count
-        FROM cbt_synced_teachers t
-        LEFT JOIN cbt_selected_supervisors s ON t.id = s.teacher_id
-        ORDER BY 
-            is_supervisor DESC,
-            t.name ASC
-    """)
-    teachers = [dict(row) for row in cursor.fetchall()]
+        eid = target_exam["id"]
+        cursor.execute("""
+            SELECT 
+                t.id, 
+                t.nip, 
+                t.name, 
+                t.email, 
+                t.synced_at,
+                CASE WHEN s.id IS NOT NULL AND s.is_active = 1 THEN 1 ELSE 0 END as is_supervisor,
+                s.assigned_at,
+                (
+                    SELECT COUNT(*) FROM cbt_supervisor_assignments a 
+                    WHERE a.exam_id = %s
+                      AND (a.supervisor1_name = t.name 
+                           OR a.supervisor2_name = t.name 
+                           OR a.supervisor3_name = t.name)
+                ) as duty_count,
+                (
+                    SELECT COUNT(*) FROM cbt_backup_supervisors b 
+                    WHERE b.exam_id = %s AND b.teacher_name = t.name
+                ) as backup_count
+            FROM cbt_synced_teachers t
+            LEFT JOIN cbt_selected_supervisors s ON t.id = s.teacher_id AND s.exam_id = %s
+            ORDER BY 
+                is_supervisor DESC,
+                t.name ASC
+        """, (eid, eid, eid))
+        teachers = [dict(row) for row in cursor.fetchall()]
 
-    total_teachers = len(teachers)
-    total_supervisors = sum(1 for t in teachers if t["is_supervisor"] == 1)
-    total_non_supervisors = total_teachers - total_supervisors
+        total_teachers = len(teachers)
+        total_supervisors = sum(1 for t in teachers if t["is_supervisor"] == 1)
+        total_non_supervisors = total_teachers - total_supervisors
+    finally:
+        db.close()
 
-    db.close()
     return {
         "success": True,
+        "has_exam_package": True,
+        "selected_exam": target_exam,
+        "exam_packages": exam_packages,
         "total": total_teachers,
         "total_supervisors": total_supervisors,
         "total_non_supervisors": total_non_supervisors,
-        "teachers": teachers
+        "teachers": teachers,
     }
 
 @router.post("/supervisors/toggle")
-def toggle_supervisor(req: ToggleSupervisorRequest, current_user: dict = Depends(get_current_user)):
-    """Menjadikan atau membatalkan seorang guru sebagai pengawas ujian"""
+def toggle_supervisor(req: ToggleSupervisorRequest, current_user: dict = Depends(require_admin)):
+    """Menjadikan atau membatalkan seorang guru sebagai pengawas ujian untuk paket ujian tertentu."""
     db = get_db()
-    cursor = db.cursor()
+    try:
+        cursor = db.cursor()
+        target_exam = _require_target_exam(cursor, req.exam_id)
+        eid = target_exam["id"]
 
-    cursor.execute("SELECT id, name, nip, email FROM cbt_synced_teachers WHERE id = ?", (req.teacher_id,))
-    tch = cursor.fetchone()
-    if not tch:
-        db.close()
-        raise HTTPException(status_code=404, detail="Data guru tidak ditemukan.")
+        cursor.execute("SELECT id, name, nip, email FROM cbt_synced_teachers WHERE id = %s", (req.teacher_id,))
+        tch = cursor.fetchone()
+        if not tch:
+            raise HTTPException(status_code=404, detail="Data guru tidak ditemukan.")
 
-    tch_dict = dict(tch)
+        tch_dict = dict(tch)
 
-    if req.is_supervisor:
-        cursor.execute("""
-            INSERT INTO cbt_selected_supervisors (teacher_id, teacher_name, nip, email, is_active, assigned_at)
-            VALUES (%s, %s, %s, %s, 1, CURRENT_TIMESTAMP)
-            ON CONFLICT(teacher_id) DO UPDATE SET 
-                is_active = 1,
-                teacher_name = EXCLUDED.teacher_name,
-                nip = EXCLUDED.nip,
-                email = EXCLUDED.email,
-                assigned_at = CURRENT_TIMESTAMP
-        """, (tch_dict["id"], tch_dict["name"], tch_dict["nip"], tch_dict["email"]))
-        msg = f"Guru '{tch_dict['name']}' berhasil ditetapkan sebagai Pengawas Ujian."
-    else:
-        cursor.execute("DELETE FROM cbt_selected_supervisors WHERE teacher_id = ?", (req.teacher_id,))
-        msg = f"Status Pengawas Ujian untuk '{tch_dict['name']}' berhasil dicabut."
-
-    db.commit()
-    db.close()
-    return {"success": True, "message": msg, "teacher_id": req.teacher_id, "is_supervisor": req.is_supervisor}
-
-@router.post("/supervisors/batch-select")
-def batch_select_supervisors(req: BatchSupervisorsRequest, current_user: dict = Depends(get_current_user)):
-    """Memperbarui penetapan pengawas ujian secara massal (pilih semua, batalkan semua, atau perbarui daftar terpilih)"""
-    db = get_db()
-    cursor = db.cursor()
-
-    if req.action == "clear_all":
-        cursor.execute("DELETE FROM cbt_selected_supervisors")
-        db.commit()
-        db.close()
-        return {"success": True, "message": "Seluruh penetapan pengawas ujian berhasil dikosongkan."}
-
-    if req.action == "set_all":
-        cursor.execute("SELECT id, name, nip, email FROM cbt_synced_teachers")
-        all_teachers = cursor.fetchall()
-        for t in all_teachers:
-            t_d = dict(t)
+        if req.is_supervisor:
             cursor.execute("""
-                INSERT INTO cbt_selected_supervisors (teacher_id, teacher_name, nip, email, is_active, assigned_at)
-                VALUES (%s, %s, %s, %s, 1, CURRENT_TIMESTAMP)
-                ON CONFLICT(teacher_id) DO UPDATE SET 
+                INSERT INTO cbt_selected_supervisors (exam_id, teacher_id, teacher_name, nip, email, is_active, assigned_at)
+                VALUES (%s, %s, %s, %s, %s, 1, CURRENT_TIMESTAMP)
+                ON CONFLICT (exam_id, teacher_id) DO UPDATE SET 
                     is_active = 1,
                     teacher_name = EXCLUDED.teacher_name,
                     nip = EXCLUDED.nip,
-                    email = EXCLUDED.email
-            """, (t_d["id"], t_d["name"], t_d["nip"], t_d["email"]))
+                    email = EXCLUDED.email,
+                    assigned_at = CURRENT_TIMESTAMP
+            """, (eid, tch_dict["id"], tch_dict["name"], tch_dict["nip"], tch_dict["email"]))
+            msg = f"Guru '{tch_dict['name']}' berhasil ditetapkan sebagai Pengawas untuk '{target_exam['title']}'."
+        else:
+            cursor.execute(
+                "DELETE FROM cbt_selected_supervisors WHERE exam_id = %s AND teacher_id = %s",
+                (eid, req.teacher_id),
+            )
+            msg = f"Status Pengawas untuk '{tch_dict['name']}' pada '{target_exam['title']}' berhasil dicabut."
+
         db.commit()
+    finally:
         db.close()
-        return {"success": True, "message": f"Seluruh guru ({len(all_teachers)} guru) berhasil ditetapkan sebagai Pengawas Ujian."}
+    return {
+        "success": True,
+        "message": msg,
+        "exam_id": eid,
+        "teacher_id": req.teacher_id,
+        "is_supervisor": req.is_supervisor,
+    }
 
-    # action == "set_selected"
-    selected_ids = set(req.teacher_ids or [])
-    cursor.execute("DELETE FROM cbt_selected_supervisors")
-    if selected_ids:
-        placeholders = ",".join(["%s"] * len(selected_ids))
-        cursor.execute(f"SELECT id, name, nip, email FROM cbt_synced_teachers WHERE id IN ({placeholders})", tuple(selected_ids))
-        chosen_teachers = cursor.fetchall()
-        for t in chosen_teachers:
-            t_d = dict(t)
-            cursor.execute("""
-                INSERT INTO cbt_selected_supervisors (teacher_id, teacher_name, nip, email, is_active, assigned_at)
-                VALUES (%s, %s, %s, %s, 1, CURRENT_TIMESTAMP)
-            """, (t_d["id"], t_d["name"], t_d["nip"], t_d["email"]))
-        count = len(chosen_teachers)
-    else:
-        count = 0
-
-    db.commit()
-    db.close()
-    return {"success": True, "message": f"Berhasil memperbarui penetapan pengawas ujian ({count} guru terpilih)."}
-
-@router.post("/supervisors")
-def assign_supervisor(req: SupervisorAssignmentRequest, current_user: dict = Depends(get_current_user)):
+@router.post("/supervisors/batch-select")
+def batch_select_supervisors(req: BatchSupervisorsRequest, current_user: dict = Depends(require_admin)):
+    """Memperbarui penetapan pengawas ujian secara massal untuk paket ujian tertentu."""
     db = get_db()
-    cursor = db.cursor()
+    try:
+        cursor = db.cursor()
+        target_exam = _require_target_exam(cursor, req.exam_id)
+        eid = target_exam["id"]
 
-    s1 = req.supervisor1_name.strip() if req.supervisor1_name and req.supervisor1_name.strip() else None
-    s2 = req.supervisor2_name.strip() if req.supervisor2_name and req.supervisor2_name.strip() else None
-    s3 = req.supervisor3_name.strip() if req.supervisor3_name and req.supervisor3_name.strip() else None
-    proctor = req.proctor_name.strip() if req.proctor_name and req.proctor_name.strip() else None
-    notes = req.notes.strip() if req.notes and req.notes.strip() else None
+        if req.action == "clear_all":
+            cursor.execute("DELETE FROM cbt_selected_supervisors WHERE exam_id = %s", (eid,))
+            db.commit()
+            return {"success": True, "exam_id": eid, "message": f"Seluruh penetapan pengawas untuk '{target_exam['title']}' berhasil dikosongkan."}
 
-    # 1. Validasi Bentrok Pengawas 1 & Pengawas 2 di Ruangan yang Sama
-    if s1 and s2 and s1 == s2:
+        if req.action == "set_all":
+            cursor.execute("SELECT id, name, nip, email FROM cbt_synced_teachers")
+            all_teachers = cursor.fetchall()
+            for t in all_teachers:
+                t_d = dict(t)
+                cursor.execute("""
+                    INSERT INTO cbt_selected_supervisors (exam_id, teacher_id, teacher_name, nip, email, is_active, assigned_at)
+                    VALUES (%s, %s, %s, %s, %s, 1, CURRENT_TIMESTAMP)
+                    ON CONFLICT (exam_id, teacher_id) DO UPDATE SET 
+                        is_active = 1,
+                        teacher_name = EXCLUDED.teacher_name,
+                        nip = EXCLUDED.nip,
+                        email = EXCLUDED.email
+                """, (eid, t_d["id"], t_d["name"], t_d["nip"], t_d["email"]))
+            db.commit()
+            return {"success": True, "exam_id": eid, "message": f"Seluruh guru ({len(all_teachers)} guru) berhasil ditetapkan sebagai Pengawas untuk '{target_exam['title']}'."}
+
+        # action == "set_selected"
+        selected_ids = set(req.teacher_ids or [])
+        cursor.execute("DELETE FROM cbt_selected_supervisors WHERE exam_id = %s", (eid,))
+        if selected_ids:
+            placeholders = ",".join(["%s"] * len(selected_ids))
+            cursor.execute(f"SELECT id, name, nip, email FROM cbt_synced_teachers WHERE id IN ({placeholders})", tuple(selected_ids))
+            chosen_teachers = cursor.fetchall()
+            for t in chosen_teachers:
+                t_d = dict(t)
+                cursor.execute("""
+                    INSERT INTO cbt_selected_supervisors (exam_id, teacher_id, teacher_name, nip, email, is_active, assigned_at)
+                    VALUES (%s, %s, %s, %s, %s, 1, CURRENT_TIMESTAMP)
+                    ON CONFLICT (exam_id, teacher_id) DO UPDATE SET
+                        is_active = 1,
+                        teacher_name = EXCLUDED.teacher_name,
+                        nip = EXCLUDED.nip,
+                        email = EXCLUDED.email
+                """, (eid, t_d["id"], t_d["name"], t_d["nip"], t_d["email"]))
+            count = len(chosen_teachers)
+        else:
+            count = 0
+
+        db.commit()
+    finally:
         db.close()
+    return {"success": True, "exam_id": eid, "message": f"Berhasil memperbarui penetapan pengawas untuk '{target_exam['title']}' ({count} guru terpilih)."}
+
+
+# -------------------------------------------------------------
+# 4c. IMPORT EXCEL/CSV JADWAL PENGAWAS RUANG & CADANGAN (KHUSUS ADMIN)
+# -------------------------------------------------------------
+
+_MAX_IMPORT_BYTES = 5 * 1024 * 1024  # Maks 5 MB
+
+_NO_SELECTED_SUPERVISORS_MSG = (
+    "Belum ada guru yang ditetapkan sebagai Pengawas Ujian. "
+    "Silakan tentukan terlebih dahulu siapa saja guru yang menjadi pengawas di menu 'Pengawas Ujian' "
+    "sebelum melakukan penjadwalan atau import jadwal pengawas."
+)
+
+_ID_MONTHS = {
+    "januari": 1, "jan": 1,
+    "februari": 2, "feb": 2, "pebruari": 2,
+    "maret": 3, "mar": 3,
+    "april": 4, "apr": 4,
+    "mei": 5, "may": 5,
+    "juni": 6, "jun": 6,
+    "juli": 7, "jul": 7,
+    "agustus": 8, "ags": 8, "agu": 8, "aug": 8,
+    "september": 9, "sep": 9, "sept": 9,
+    "oktober": 10, "okt": 10, "oct": 10,
+    "november": 11, "nov": 11, "nopember": 11,
+    "desember": 12, "des": 12, "dec": 12,
+}
+
+
+def _norm_cell_str(val) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, float) and val.is_integer():
+        return str(int(val))
+    return str(val).strip()
+
+
+def _norm_nip(val) -> str:
+    return re.sub(r"[\s\-]+", "", _norm_cell_str(val))
+
+
+def _parse_import_date(val) -> str:
+    """Konversi nilai tanggal Excel/CSV (datetime, date, serial number, YYYY-MM-DD, DD/MM/YYYY, atau tanggal Indonesia) ke YYYY-MM-DD."""
+    if val is None:
+        return ""
+    if isinstance(val, datetime):
+        return val.strftime("%Y-%m-%d")
+    if isinstance(val, date):
+        return val.strftime("%Y-%m-%d")
+    if isinstance(val, (int, float)) and 30000 <= val <= 80000:
+        try:
+            d = datetime(1899, 12, 30) + timedelta(days=int(val))
+            return d.strftime("%Y-%m-%d")
+        except Exception:
+            pass
+    raw = str(val).strip()
+    if not raw:
+        return ""
+    # Hapus prefiks nama hari jika ada, mis. "Senin, 01 Juni 2026"
+    if "," in raw:
+        after_comma = raw.split(",", 1)[1].strip()
+        if after_comma:
+            raw = after_comma
+
+    raw_short = raw[:10]
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d", "%d.%m.%Y"):
+        try:
+            return datetime.strptime(raw_short, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+
+    # Coba format tanggal berbahasa Indonesia, mis. "1 Juni 2026" / "15 Ags 2026"
+    m_id = re.match(r"^(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})$", raw)
+    if m_id:
+        day_i = int(m_id.group(1))
+        mon_key = m_id.group(2).lower()
+        year_i = int(m_id.group(3))
+        if mon_key in _ID_MONTHS:
+            try:
+                return date(year_i, _ID_MONTHS[mon_key], day_i).strftime("%Y-%m-%d")
+            except ValueError:
+                pass
+    return ""
+
+
+def _read_tabular_sheets(filename: str, content: bytes) -> dict[str, list[list]]:
+    """Membaca file .xlsx atau .csv menjadi dict {nama_sheet: [[cell, ...], ...]}."""
+    lower_name = (filename or "").lower()
+    if lower_name.endswith(".csv"):
+        try:
+            text = content.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = content.decode("latin-1", errors="ignore")
+        sample = text[:2048]
+        delim = ";" if sample.count(";") > sample.count(",") else ","
+        rows = list(csv.reader(io.StringIO(text), delimiter=delim))
+        return {"CSV": rows}
+
+    if lower_name.endswith(".xlsx"):
+        import openpyxl
+        try:
+            wb = openpyxl.load_workbook(io.BytesIO(content), data_only=True)
+        except Exception:
+            raise HTTPException(status_code=400, detail="File Excel (.xlsx) rusak atau tidak valid.")
+        sheets: dict[str, list[list]] = {}
+        for sheet_name in wb.sheetnames:
+            ws = wb[sheet_name]
+            sheets[sheet_name] = [list(r) for r in ws.iter_rows(values_only=True)]
+        wb.close()
+        return sheets
+
+    raise HTTPException(status_code=400, detail="Format file tidak didukung. Gunakan file Excel (.xlsx) atau CSV (.csv).")
+
+
+def _build_teacher_lookup(cursor):
+    cursor.execute("SELECT id, nip, name, email FROM cbt_synced_teachers ORDER BY id ASC")
+    teachers = [dict(r) for r in cursor.fetchall()]
+    by_nip: dict[str, dict] = {}
+    by_email: dict[str, dict] = {}
+    by_name: dict[str, dict] = {}
+    by_clean_name: dict[str, dict] = {}
+    for t in teachers:
+        n_nip = _norm_nip(t.get("nip"))
+        if n_nip:
+            by_nip[n_nip.lower()] = t
+        n_email = _norm_cell_str(t.get("email")).lower()
+        if n_email:
+            by_email[n_email] = t
+        n_name = _norm_cell_str(t.get("name")).lower()
+        if n_name:
+            by_name[n_name] = t
+            c_name = clean_academic_titles(t.get("name") or "").lower()
+            if c_name and c_name not in by_clean_name:
+                by_clean_name[c_name] = t
+    return {
+        "teachers": teachers,
+        "by_nip": by_nip,
+        "by_email": by_email,
+        "by_name": by_name,
+        "by_clean_name": by_clean_name,
+    }
+
+
+def _build_selected_supervisor_lookup(cursor, exam_id: int):
+    """
+    Membangun indeks pencocokan khusus guru yang SUDAH ditetapkan aktif sebagai Pengawas Ujian
+    untuk paket ujian `exam_id` di tabel cbt_selected_supervisors (diperkaya NIP/email dari cbt_synced_teachers).
+    """
+    cursor.execute("""
+        SELECT
+            s.teacher_id AS id,
+            s.teacher_name AS name,
+            COALESCE(NULLIF(TRIM(COALESCE(s.nip, '')), ''), t.nip) AS nip,
+            COALESCE(NULLIF(TRIM(COALESCE(s.email, '')), ''), t.email) AS email
+        FROM cbt_selected_supervisors s
+        LEFT JOIN cbt_synced_teachers t ON s.teacher_id = t.id
+        WHERE s.exam_id = %s AND s.is_active = 1
+        ORDER BY s.teacher_name ASC
+    """, (exam_id,))
+    supervisors = [dict(r) for r in cursor.fetchall()]
+    by_nip: dict[str, dict] = {}
+    by_email: dict[str, dict] = {}
+    by_name: dict[str, dict] = {}
+    by_clean_name: dict[str, dict] = {}
+    for s in supervisors:
+        n_nip = _norm_nip(s.get("nip"))
+        if n_nip:
+            by_nip[n_nip.lower()] = s
+        n_email = _norm_cell_str(s.get("email")).lower()
+        if n_email:
+            by_email[n_email] = s
+        n_name = _norm_cell_str(s.get("name")).lower()
+        if n_name:
+            by_name[n_name] = s
+            c_name = clean_academic_titles(s.get("name") or "").lower()
+            if c_name and c_name not in by_clean_name:
+                by_clean_name[c_name] = s
+    return {
+        "supervisors": supervisors,
+        "teachers": supervisors,
+        "by_nip": by_nip,
+        "by_email": by_email,
+        "by_name": by_name,
+        "by_clean_name": by_clean_name,
+    }
+
+
+def _require_active_selected_supervisors(cursor, exam_id: int) -> dict:
+    """Memastikan minimal 1 guru telah ditetapkan sebagai Pengawas Ujian aktif untuk paket ujian `exam_id`."""
+    lookup = _build_selected_supervisor_lookup(cursor, exam_id)
+    if not lookup["supervisors"]:
+        raise HTTPException(status_code=400, detail=_NO_SELECTED_SUPERVISORS_MSG)
+    return lookup
+
+
+def _match_teacher(lookup: dict, nip: str = "", name: str = "", email: str = "") -> Optional[dict]:
+    n_nip = _norm_nip(nip).lower()
+    if n_nip and n_nip in lookup["by_nip"]:
+        return lookup["by_nip"][n_nip]
+    n_email = _norm_cell_str(email).lower()
+    if n_email and n_email in lookup["by_email"]:
+        return lookup["by_email"][n_email]
+    n_name = _norm_cell_str(name).lower()
+    if n_name:
+        if n_name in lookup["by_name"]:
+            return lookup["by_name"][n_name]
+        n_as_nip = _norm_nip(name).lower()
+        if n_as_nip and n_as_nip in lookup["by_nip"]:
+            return lookup["by_nip"][n_as_nip]
+        c_name = clean_academic_titles(name).lower()
+        if c_name and c_name in lookup["by_clean_name"]:
+            return lookup["by_clean_name"][c_name]
+    return None
+
+
+@router.get("/supervisors/import-template")
+def download_supervisor_schedule_template(
+    exam_id: Optional[int] = None,
+    current_user: dict = Depends(require_admin),
+):
+    """
+    Mengunduh template Excel (.xlsx) multi-sheet untuk import Jadwal Pengawas Ruang & Cadangan (Role Admin)
+    yang terikat pada paket ujian tertentu (`exam_id`), lengkap dengan dropdown Data Validation.
+    """
+    import openpyxl
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.worksheet.datavalidation import DataValidation
+
+    db = get_db()
+    try:
+        cursor = db.cursor()
+        target_exam = _require_target_exam(cursor, exam_id)
+        eid = target_exam["id"]
+        sup_lookup = _require_active_selected_supervisors(cursor, eid)
+        sup_list = sup_lookup["supervisors"]
+
+        cursor.execute("SELECT name FROM cbt_rooms ORDER BY name ASC")
+        rooms = [r[0] for r in cursor.fetchall()]
+        cursor.execute("SELECT session_name, start_time, end_time FROM cbt_sessions ORDER BY start_time ASC")
+        sessions = [dict(r) for r in cursor.fetchall()]
+        dates = _get_exam_available_dates(cursor, target_exam)
+    finally:
+        db.close()
+
+    wb = openpyxl.Workbook()
+    header_fill = PatternFill(start_color="4F46E5", end_color="4F46E5", fill_type="solid")
+    backup_fill = PatternFill(start_color="D97706", end_color="D97706", fill_type="solid")
+    ref_fill = PatternFill(start_color="0F766E", end_color="0F766E", fill_type="solid")
+    note_fill = PatternFill(start_color="EEF2FF", end_color="EEF2FF", fill_type="solid")
+    header_font = Font(bold=True, color="FFFFFF", size=11)
+    note_font = Font(italic=True, color="3730A3", size=10)
+    thin_border = Border(
+        left=Side(style="thin", color="CBD5E1"),
+        right=Side(style="thin", color="CBD5E1"),
+        top=Side(style="thin", color="CBD5E1"),
+        bottom=Side(style="thin", color="CBD5E1"),
+    )
+
+    sample_date = dates[0] if dates else datetime.now().strftime("%Y-%m-%d")
+    sample_room_1 = rooms[0] if len(rooms) > 0 else "Ruang 01"
+    sample_room_2 = rooms[1] if len(rooms) > 1 else "Ruang 02"
+    sample_session = sessions[0]["session_name"] if sessions else "Sesi 1"
+    t1 = sup_list[0]["name"]
+    t2 = sup_list[1]["name"] if len(sup_list) > 1 else ""
+    t3 = sup_list[2]["name"] if len(sup_list) > 2 else ""
+    t4 = sup_list[3]["name"] if len(sup_list) > 3 else ""
+    t5 = sup_list[4]["name"] if len(sup_list) > 4 else ""
+
+    # Sheet 1: Jadwal Pengawas Ruang
+    ws1 = wb.active
+    ws1.title = "Jadwal Pengawas Ruang"
+    ws1.merge_cells("A1:G1")
+    ws1["A1"] = (
+        f"TEMPLATE IMPORT JADWAL PENGAWAS RUANG — PAKET: {target_exam['title']} — "
+        "Hanya guru yang ditetapkan di menu 'Pengawas Ujian' untuk paket ini (Sheet 'Referensi Master') yang dapat dijadwalkan. Format Tanggal: YYYY-MM-DD / DD/MM/YYYY."
+    )
+    ws1["A1"].font = note_font
+    ws1["A1"].fill = note_fill
+    ws1["A1"].alignment = Alignment(vertical="center", wrap_text=True)
+    ws1.row_dimensions[1].height = 28
+
+    h1 = ["Tanggal Ujian", "Ruangan", "Sesi", "Pengawas 1", "Pengawas 2", "Pengawas 3 (Opsional)", "Catatan"]
+    ws1.append(h1)
+    for col_idx in range(1, len(h1) + 1):
+        c = ws1.cell(row=2, column=col_idx)
+        c.fill = header_fill
+        c.font = header_font
+        c.alignment = Alignment(horizontal="center", vertical="center")
+        c.border = thin_border
+    ws1.row_dimensions[2].height = 24
+
+    ws1.append([sample_date, sample_room_1, sample_session, t1, t2, "", ""])
+    sample_room_rows = [3]
+    if t3:
+        ws1.append([sample_date, sample_room_2, sample_session, t3, t4, "", ""])
+        sample_room_rows.append(4)
+    for r_i in sample_room_rows:
+        for c_i in range(1, 8):
+            ws1.cell(row=r_i, column=c_i).border = thin_border
+
+    for i, w in enumerate([18, 22, 18, 32, 32, 26, 26], 1):
+        ws1.column_dimensions[openpyxl.utils.get_column_letter(i)].width = w
+
+    # Sheet 2: Pengawas Cadangan
+    ws2 = wb.create_sheet("Pengawas Cadangan")
+    ws2.merge_cells("A1:E1")
+    ws2["A1"] = "OPSIONAL: Jadwal Pengawas Cadangan (Standby Sekretariat) per Tanggal & Sesi (hanya dari daftar Pengawas Ujian terpilih)."
+    ws2["A1"].font = note_font
+    ws2["A1"].fill = note_fill
+    ws2["A1"].alignment = Alignment(vertical="center")
+    ws2.row_dimensions[1].height = 24
+
+    h2 = ["Tanggal Ujian", "Sesi", "Nama Pengawas Cadangan", "Urutan", "Catatan"]
+    ws2.append(h2)
+    for col_idx in range(1, len(h2) + 1):
+        c = ws2.cell(row=2, column=col_idx)
+        c.fill = backup_fill
+        c.font = header_font
+        c.alignment = Alignment(horizontal="center", vertical="center")
+        c.border = thin_border
+    ws2.row_dimensions[2].height = 24
+
+    if t5:
+        ws2.append([sample_date, sample_session, t5, 1, "Standby Sekretariat"])
+        for c_i in range(1, 6):
+            ws2.cell(row=3, column=c_i).border = thin_border
+    for i, w in enumerate([18, 18, 34, 10, 28], 1):
+        ws2.column_dimensions[openpyxl.utils.get_column_letter(i)].width = w
+
+    # Sheet 3: Referensi Master (sumber dropdown Excel)
+    ws3 = wb.create_sheet("Referensi Master")
+    h3 = ["Tanggal Ujian Aktif", "Master Ruangan", "Master Sesi", "Nama Pengawas / Guru", "NIP Guru"]
+    ws3.append(h3)
+    for col_idx in range(1, len(h3) + 1):
+        c = ws3.cell(row=1, column=col_idx)
+        c.fill = ref_fill
+        c.font = header_font
+        c.alignment = Alignment(horizontal="center", vertical="center")
+        c.border = thin_border
+    ws3.row_dimensions[1].height = 24
+
+    max_ref_rows = max(len(dates), len(rooms), len(sessions), len(sup_list), 1)
+    for i in range(max_ref_rows):
+        d_val = dates[i] if i < len(dates) else ""
+        r_val = rooms[i] if i < len(rooms) else ""
+        s_val = sessions[i]["session_name"] if i < len(sessions) else ""
+        t_val = sup_list[i]["name"] if i < len(sup_list) else ""
+        nip_val = (sup_list[i].get("nip") or "") if i < len(sup_list) else ""
+        ws3.append([d_val, r_val, s_val, t_val, nip_val])
+        for c_i in range(1, 6):
+            ws3.cell(row=2 + i, column=c_i).border = thin_border
+
+    for i, w in enumerate([20, 22, 20, 34, 24], 1):
+        ws3.column_dimensions[openpyxl.utils.get_column_letter(i)].width = w
+
+    # Tambahkan Excel Data Validation Dropdown (allow_blank=True, warning style agar tetap fleksibel)
+    if dates:
+        dv_date = DataValidation(type="list", formula1=f"='Referensi Master'!$A$2:$A${len(dates) + 1}", allow_blank=True)
+        dv_date.errorStyle = "warning"
+        ws1.add_data_validation(dv_date)
+        dv_date.add("A3:A200")
+        dv_date2 = DataValidation(type="list", formula1=f"='Referensi Master'!$A$2:$A${len(dates) + 1}", allow_blank=True)
+        dv_date2.errorStyle = "warning"
+        ws2.add_data_validation(dv_date2)
+        dv_date2.add("A3:A200")
+    if rooms:
+        dv_room = DataValidation(type="list", formula1=f"='Referensi Master'!$B$2:$B${len(rooms) + 1}", allow_blank=True)
+        dv_room.errorStyle = "warning"
+        ws1.add_data_validation(dv_room)
+        dv_room.add("B3:B200")
+    if sessions:
+        dv_sess = DataValidation(type="list", formula1=f"='Referensi Master'!$C$2:$C${len(sessions) + 1}", allow_blank=True)
+        dv_sess.errorStyle = "warning"
+        ws1.add_data_validation(dv_sess)
+        dv_sess.add("C3:C200")
+        dv_sess2 = DataValidation(type="list", formula1=f"='Referensi Master'!$C$2:$C${len(sessions) + 1}", allow_blank=True)
+        dv_sess2.errorStyle = "warning"
+        ws2.add_data_validation(dv_sess2)
+        dv_sess2.add("B3:B200")
+    if sup_list:
+        dv_sup = DataValidation(type="list", formula1=f"='Referensi Master'!$D$2:$D${len(sup_list) + 1}", allow_blank=True)
+        dv_sup.errorStyle = "warning"
+        ws1.add_data_validation(dv_sup)
+        dv_sup.add("D3:F200")
+        dv_sup2 = DataValidation(type="list", formula1=f"='Referensi Master'!$D$2:$D${len(sup_list) + 1}", allow_blank=True)
+        dv_sup2.errorStyle = "warning"
+        ws2.add_data_validation(dv_sup2)
+        dv_sup2.add("C3:C200")
+
+    out = io.BytesIO()
+    wb.save(out)
+    out.seek(0)
+    return StreamingResponse(
+        out,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="template_import_jadwal_pengawas_cbt.xlsx"'},
+    )
+
+
+@router.post("/supervisors/import")
+async def import_supervisor_schedules(
+    file: UploadFile = File(...),
+    exam_id: Optional[int] = Form(None),
+    replace_existing: bool = Form(False),
+    dry_run: bool = Form(False),
+    current_user: dict = Depends(require_admin),
+):
+    """
+    Import massal Jadwal Pengawas Ruang & Pengawas Cadangan dari Excel (.xlsx) atau CSV (.csv) — Khusus Role Admin.
+    Terikat langsung ke paket ujian (`exam_id`), mendukung `dry_run`, tanggal Indonesia, sel merge, serta deteksi bentrok lintas paket.
+    """
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="File import kosong.")
+    if len(content) > _MAX_IMPORT_BYTES:
+        raise HTTPException(status_code=413, detail="Ukuran file melebihi batas maksimum 5 MB.")
+
+    # Prasyarat wajib: paket ujian harus tersedia & pengawas untuk paket tersebut sudah ditetapkan
+    db_check = get_db()
+    try:
+        cur_check = db_check.cursor()
+        pre_exam = _require_target_exam(cur_check, exam_id)
+        _require_active_selected_supervisors(cur_check, pre_exam["id"])
+    finally:
+        db_check.close()
+
+    sheets = _read_tabular_sheets(file.filename or "", content)
+
+    # Identifikasi sheet ruang & sheet cadangan
+    room_sheet_name = None
+    backup_sheet_name = None
+    for sname in sheets.keys():
+        low = sname.lower()
+        if "referensi" in low or "master" in low:
+            continue
+        if "cadangan" in low or "backup" in low:
+            backup_sheet_name = sname
+        elif room_sheet_name is None:
+            room_sheet_name = sname
+
+    if room_sheet_name is None:
+        room_sheet_name = next(iter(sheets.keys()))
+
+    room_rows = sheets.get(room_sheet_name, [])
+    backup_rows = sheets.get(backup_sheet_name, []) if backup_sheet_name else []
+
+    def _find_header(rows_list, keys_spec: dict[str, tuple[str, ...]]):
+        for r_idx, row in enumerate(rows_list[:10]):
+            norm_row = [_norm_cell_str(c).lower() for c in row]
+            found = {k: -1 for k in keys_spec}
+            for c_idx, txt in enumerate(norm_row):
+                if not txt:
+                    continue
+                for k, aliases in keys_spec.items():
+                    if found[k] == -1 and any(a in txt for a in aliases):
+                        found[k] = c_idx
+                        break
+            if any(v != -1 for v in found.values()):
+                if found.get("date", -1) != -1 or found.get("room", -1) != -1 or found.get("teacher", -1) != -1:
+                    return r_idx, found
+        return -1, {k: -1 for k in keys_spec}
+
+    r_hdr_idx, r_cols = _find_header(room_rows, {
+        "date": ("tanggal", "tgl", "exam_date", "date"),
+        "room": ("ruang", "room"),
+        "session": ("sesi", "session"),
+        "sup1": ("pengawas 1", "pengawas1", "supervisor 1", "supervisor1"),
+        "sup2": ("pengawas 2", "pengawas2", "supervisor 2", "supervisor2"),
+        "sup3": ("pengawas 3", "pengawas3", "supervisor 3", "supervisor3"),
+        "proctor": ("proktor", "proctor"),
+        "notes": ("catatan", "notes", "keterangan"),
+    })
+    if r_hdr_idx == -1 or r_cols["date"] == -1 or r_cols["room"] == -1 or r_cols["session"] == -1:
         raise HTTPException(
             status_code=400,
-            detail=f"Jadwal Bentrok: Guru '{s1}' tidak dapat dipilih sekaligus sebagai Pengawas 1 dan Pengawas 2 di ruangan yang sama."
+            detail="Header kolom Jadwal Pengawas Ruang tidak dikenali. Wajib memuat kolom 'Tanggal Ujian', 'Ruangan', dan 'Sesi'.",
         )
 
-    # Tentukan ID penugasan yang sedang diproses untuk mengecualikan diri sendiri saat pengecekan bentrok
-    target_id = req.id
-    if not target_id:
-        cursor.execute("""
-            SELECT id FROM cbt_supervisor_assignments
-            WHERE exam_date = ? AND room_name = ? AND session_name = ?
-        """, (req.exam_date, req.room_name, req.session_name))
-        existing_row = cursor.fetchone()
-        if existing_row:
-            target_id = existing_row[0]
+    b_hdr_idx, b_cols = (-1, {})
+    if backup_rows:
+        b_hdr_idx, b_cols = _find_header(backup_rows, {
+            "date": ("tanggal", "tgl", "exam_date", "date"),
+            "session": ("sesi", "session"),
+            "teacher": ("pengawas", "nama", "guru", "teacher"),
+            "order": ("urutan", "order", "no"),
+            "notes": ("catatan", "notes", "keterangan"),
+        })
 
-    # 2. Validasi Bentrok Guru Mengawas di Ruangan Lain pada Tanggal & Sesi yang Sama
-    supervisors_to_check = [s for s in [s1, s2, s3] if s]
-    for tch in supervisors_to_check:
-        if target_id is not None:
-            cursor.execute("""
-                SELECT room_name FROM cbt_supervisor_assignments
-                WHERE exam_date = %s AND session_name = %s
-                  AND id != %s
-                  AND (supervisor1_name = %s OR supervisor2_name = %s OR supervisor3_name = %s)
-            """, (req.exam_date, req.session_name, target_id, tch, tch, tch))
-        else:
-            cursor.execute("""
-                SELECT room_name FROM cbt_supervisor_assignments
-                WHERE exam_date = %s AND session_name = %s
-                  AND (supervisor1_name = %s OR supervisor2_name = %s OR supervisor3_name = %s)
-            """, (req.exam_date, req.session_name, tch, tch, tch))
-        clash_room = cursor.fetchone()
-        if clash_room:
-            db.close()
+    db = get_db()
+    try:
+        cursor = db.cursor()
+        target_exam = _require_target_exam(cursor, exam_id)
+        eid = target_exam["id"]
+        sup_lookup = _require_active_selected_supervisors(cursor, eid)
+
+        # Lookup kanonik untuk nama ruangan & sesi dari master DB
+        cursor.execute("SELECT name FROM cbt_rooms")
+        room_canon = {_norm_cell_str(r[0]).lower(): _norm_cell_str(r[0]) for r in cursor.fetchall() if r[0]}
+        cursor.execute("SELECT session_name FROM cbt_sessions")
+        session_canon = {_norm_cell_str(s[0]).lower(): _norm_cell_str(s[0]) for s in cursor.fetchall() if s[0]}
+
+        def _resolve_selected_sup(raw_val) -> tuple[Optional[str], bool]:
+            """Mencocokkan nama/NIP/email secara ketat hanya terhadap daftar Pengawas Ujian aktif."""
+            cleaned = _norm_cell_str(raw_val)
+            if not cleaned or cleaned == "-":
+                return None, True
+            matched = _match_teacher(sup_lookup, name=cleaned, nip=cleaned, email=cleaned)
+            if matched:
+                return matched["name"], True
+            return cleaned, False
+
+        parsed_assignments = []
+        parsed_backups = []
+        warnings: list[str] = []
+        skipped = 0
+        conflicts = 0
+        unregistered = 0
+        imported_dates: set[str] = set()
+
+        # 1. Parse Sheet Jadwal Pengawas Ruang (mendukung carry-forward sel merge Tanggal & Sesi)
+        last_room_date = ""
+        last_room_session = ""
+        for row_num, row in enumerate(room_rows[r_hdr_idx + 1:], start=r_hdr_idx + 2):
+            def _get(col_key):
+                c_i = r_cols.get(col_key, -1)
+                return row[c_i] if (c_i != -1 and c_i < len(row)) else None
+
+            raw_date = _get("date")
+            raw_room = _norm_cell_str(_get("room"))
+            raw_session = _norm_cell_str(_get("session"))
+            raw_s1 = _norm_cell_str(_get("sup1"))
+            raw_s2 = _norm_cell_str(_get("sup2"))
+            raw_s3 = _norm_cell_str(_get("sup3"))
+            raw_proctor = _norm_cell_str(_get("proctor"))
+
+            # Baris benar-benar kosong
+            if not any([raw_date, raw_room, raw_session, raw_s1, raw_s2, raw_s3, raw_proctor]):
+                continue
+
+            exam_date = _parse_import_date(raw_date) if raw_date else last_room_date
+            if raw_date and not exam_date:
+                skipped += 1
+                warnings.append(f"Ruang baris {row_num}: Format tanggal '{raw_date}' tidak dikenali.")
+                continue
+            if exam_date:
+                last_room_date = exam_date
+
+            session_raw = raw_session or last_room_session
+            if raw_session:
+                last_room_session = raw_session
+
+            if not exam_date or not raw_room or not session_raw:
+                skipped += 1
+                warnings.append(f"Ruang baris {row_num}: Tanggal/Ruangan/Sesi tidak lengkap.")
+                continue
+
+            room_name = room_canon.get(raw_room.lower(), raw_room)
+            session_name = session_canon.get(session_raw.lower(), session_raw)
+
+            s1, ok1 = _resolve_selected_sup(raw_s1)
+            s2, ok2 = _resolve_selected_sup(raw_s2)
+            s3, ok3 = _resolve_selected_sup(raw_s3)
+            proctor = raw_proctor if (raw_proctor and raw_proctor != "-") else None
+            notes = _norm_cell_str(_get("notes")) or None
+
+            if not any([s1, s2, s3]):
+                skipped += 1
+                warnings.append(f"Ruang baris {row_num} ({room_name} - {session_name}): Belum ada nama pengawas.")
+                continue
+
+            unreg_names = [nm for nm, ok in ((s1, ok1), (s2, ok2), (s3, ok3)) if nm and not ok]
+
+            imported_dates.add(exam_date)
+            parsed_assignments.append({
+                "row_num": row_num,
+                "exam_date": exam_date,
+                "room_name": room_name,
+                "session_name": session_name,
+                "s1": s1,
+                "s2": s2,
+                "s3": s3,
+                "proctor": proctor,
+                "notes": notes,
+                "unreg_names": unreg_names,
+            })
+
+        # 2. Parse Sheet Pengawas Cadangan (opsional, mendukung carry-forward Tanggal & Sesi)
+        if b_hdr_idx != -1 and b_cols.get("date", -1) != -1 and b_cols.get("session", -1) != -1 and b_cols.get("teacher", -1) != -1:
+            last_b_date = ""
+            last_b_session = ""
+            for row_num, row in enumerate(backup_rows[b_hdr_idx + 1:], start=b_hdr_idx + 2):
+                def _getb(col_key):
+                    c_i = b_cols.get(col_key, -1)
+                    return row[c_i] if (c_i != -1 and c_i < len(row)) else None
+
+                raw_date = _getb("date")
+                raw_session = _norm_cell_str(_getb("session"))
+                raw_tch = _getb("teacher")
+                if not any([raw_date, raw_session, raw_tch]):
+                    continue
+
+                exam_date = _parse_import_date(raw_date) if raw_date else last_b_date
+                if raw_date and not exam_date:
+                    skipped += 1
+                    warnings.append(f"Cadangan baris {row_num}: Format tanggal '{raw_date}' tidak dikenali.")
+                    continue
+                if exam_date:
+                    last_b_date = exam_date
+
+                session_raw = raw_session or last_b_session
+                if raw_session:
+                    last_b_session = raw_session
+
+                tch_name, ok_tch = _resolve_selected_sup(raw_tch)
+                if not exam_date or not session_raw or not tch_name:
+                    skipped += 1
+                    warnings.append(f"Cadangan baris {row_num}: Tanggal/Sesi/Nama Pengawas tidak lengkap.")
+                    continue
+
+                session_name = session_canon.get(session_raw.lower(), session_raw)
+                ord_raw = _norm_cell_str(_getb("order"))
+                order_num = int(ord_raw) if ord_raw.isdigit() else 1
+                notes = _norm_cell_str(_getb("notes")) or "Standby Sekretariat"
+                imported_dates.add(exam_date)
+                parsed_backups.append({
+                    "row_num": row_num,
+                    "exam_date": exam_date,
+                    "session_name": session_name,
+                    "teacher_name": tch_name,
+                    "order_num": order_num,
+                    "notes": notes,
+                    "is_registered": ok_tch,
+                })
+
+        if not parsed_assignments and not parsed_backups:
+            raise HTTPException(status_code=400, detail="Tidak ada data jadwal pengawas yang valid untuk diimpor.")
+
+        # 3. Bangun peta jadwal eksisting di DB (termasuk lintas paket aktif/draft untuk cegah bentrok antar-paket)
+        # Map: (exam_date, session_name) -> {teacher_name_lower: (room_name, occ_exam_id, occ_exam_title)}
+        room_occupants: dict[tuple[str, str], dict[str, tuple[str, int, str]]] = {}
+        # Map: (exam_date, session_name) -> {teacher_name_lower: (occ_exam_id, occ_exam_title)}
+        backup_occupants: dict[tuple[str, str], dict[str, tuple[int, str]]] = {}
+
+        if imported_dates:
+            placeholders = ",".join(["%s"] * len(imported_dates))
+            if replace_existing:
+                # Tetap muat jadwal dari paket ujian LAIN yang aktif/draft agar bentrok lintas paket tetap terdeteksi
+                cursor.execute(f"""
+                    SELECT a.exam_id, e.title AS exam_title, a.exam_date, a.session_name, a.room_name,
+                           a.supervisor1_name, a.supervisor2_name, a.supervisor3_name
+                    FROM cbt_supervisor_assignments a
+                    JOIN cbt_exams e ON a.exam_id = e.id
+                    WHERE LOWER(COALESCE(e.status, 'draft')) IN ('active', 'draft')
+                      AND a.exam_id != %s
+                      AND a.exam_date IN ({placeholders})
+                """, (eid, *imported_dates))
+            else:
+                cursor.execute(f"""
+                    SELECT a.exam_id, e.title AS exam_title, a.exam_date, a.session_name, a.room_name,
+                           a.supervisor1_name, a.supervisor2_name, a.supervisor3_name
+                    FROM cbt_supervisor_assignments a
+                    JOIN cbt_exams e ON a.exam_id = e.id
+                    WHERE LOWER(COALESCE(e.status, 'draft')) IN ('active', 'draft')
+                      AND a.exam_date IN ({placeholders})
+                """, tuple(imported_dates))
+            for r in cursor.fetchall():
+                key = (r["exam_date"], r["session_name"])
+                occ = room_occupants.setdefault(key, {})
+                for sf in ("supervisor1_name", "supervisor2_name", "supervisor3_name"):
+                    if r.get(sf):
+                        occ[r[sf].strip().lower()] = (r["room_name"], r["exam_id"], r["exam_title"] or "")
+
+            if replace_existing:
+                cursor.execute(f"""
+                    SELECT b.exam_id, e.title AS exam_title, b.exam_date, b.session_name, b.teacher_name
+                    FROM cbt_backup_supervisors b
+                    JOIN cbt_exams e ON b.exam_id = e.id
+                    WHERE LOWER(COALESCE(e.status, 'draft')) IN ('active', 'draft')
+                      AND b.exam_id != %s
+                      AND b.exam_date IN ({placeholders})
+                """, (eid, *imported_dates))
+            else:
+                cursor.execute(f"""
+                    SELECT b.exam_id, e.title AS exam_title, b.exam_date, b.session_name, b.teacher_name
+                    FROM cbt_backup_supervisors b
+                    JOIN cbt_exams e ON b.exam_id = e.id
+                    WHERE LOWER(COALESCE(e.status, 'draft')) IN ('active', 'draft')
+                      AND b.exam_date IN ({placeholders})
+                """, tuple(imported_dates))
+            for r in cursor.fetchall():
+                key = (r["exam_date"], r["session_name"])
+                if r.get("teacher_name"):
+                    backup_occupants.setdefault(key, {})[r["teacher_name"].strip().lower()] = (r["exam_id"], r["exam_title"] or "")
+
+        # 4. Validasi seluruh baris ruang & cadangan (status pengawas terpilih + bentrok intra-file, DB, & lintas paket)
+        valid_assignments = []
+        preview_assignments = []
+        for item in parsed_assignments:
+            if item["unreg_names"]:
+                unregistered += 1
+                names_lbl = ", ".join(f"'{n}'" for n in item["unreg_names"])
+                reason = f"Guru {names_lbl} belum ditetapkan sebagai Pengawas Ujian untuk paket '{target_exam['title']}'."
+                warnings.append(f"Ruang baris {item['row_num']}: Bukan Pengawas Terpilih — {reason}")
+                preview_assignments.append({
+                    "row_num": item["row_num"],
+                    "exam_date": item["exam_date"],
+                    "room_name": item["room_name"],
+                    "session_name": item["session_name"],
+                    "supervisor1_name": item["s1"],
+                    "supervisor2_name": item["s2"],
+                    "supervisor3_name": item["s3"],
+                    "proctor_name": item["proctor"],
+                    "status": "unregistered",
+                    "reason": reason,
+                })
+                continue
+
+            sups = [s for s in (item["s1"], item["s2"], item["s3"]) if s]
+            lower_sups = [s.strip().lower() for s in sups]
+            key = (item["exam_date"], item["session_name"])
+            occ = room_occupants.setdefault(key, {})
+            b_occ = backup_occupants.get(key, {})
+
+            clash_reason = None
+            if len(lower_sups) != len(set(lower_sups)):
+                clash_reason = f"Pengawas duplikat di ruangan yang sama ({item['room_name']})."
+            else:
+                for s_orig, s_low in zip(sups, lower_sups):
+                    existing_info = occ.get(s_low)
+                    if existing_info:
+                        existing_room, occ_eid, occ_title = existing_info
+                        if occ_eid != eid:
+                            clash_reason = f"'{s_orig}' sudah bertugas di '{existing_room}' (Paket: '{occ_title}') pada {item['exam_date']} {item['session_name']}."
+                            break
+                        if existing_room.lower() != item["room_name"].lower():
+                            clash_reason = f"'{s_orig}' sudah bertugas di '{existing_room}' pada {item['exam_date']} {item['session_name']}."
+                            break
+                    if s_low in b_occ:
+                        b_eid, b_title = b_occ[s_low]
+                        pkg_note = f" (Paket: '{b_title}')" if b_eid != eid else ""
+                        clash_reason = f"'{s_orig}' sudah terdaftar sebagai Pengawas Cadangan{pkg_note} pada {item['exam_date']} {item['session_name']}."
+                        break
+
+            if clash_reason:
+                conflicts += 1
+                warnings.append(f"Ruang baris {item['row_num']}: Bentrok — {clash_reason}")
+                preview_assignments.append({
+                    "row_num": item["row_num"],
+                    "exam_date": item["exam_date"],
+                    "room_name": item["room_name"],
+                    "session_name": item["session_name"],
+                    "supervisor1_name": item["s1"],
+                    "supervisor2_name": item["s2"],
+                    "supervisor3_name": item["s3"],
+                    "proctor_name": item["proctor"],
+                    "status": "conflict",
+                    "reason": clash_reason,
+                })
+                continue
+
+            # Tandai ruangan ini ditempati pengawas tersebut (hapus entri lama di ruangan & paket yang sama jika overwrite slot)
+            for k_tch in [k for k, (rm, oeid, _) in occ.items() if oeid == eid and rm.lower() == item["room_name"].lower()]:
+                occ.pop(k_tch, None)
+            for s_low in lower_sups:
+                occ[s_low] = (item["room_name"], eid, target_exam["title"])
+
+            valid_assignments.append(item)
+            preview_assignments.append({
+                "row_num": item["row_num"],
+                "exam_date": item["exam_date"],
+                "room_name": item["room_name"],
+                "session_name": item["session_name"],
+                "supervisor1_name": item["s1"],
+                "supervisor2_name": item["s2"],
+                "supervisor3_name": item["s3"],
+                "proctor_name": item["proctor"],
+                "status": "valid",
+            })
+
+        valid_backups = []
+        preview_backups = []
+        for b in parsed_backups:
+            if not b["is_registered"]:
+                unregistered += 1
+                reason = f"Guru '{b['teacher_name']}' belum ditetapkan sebagai Pengawas Ujian untuk paket '{target_exam['title']}'."
+                warnings.append(f"Cadangan baris {b['row_num']}: Bukan Pengawas Terpilih — {reason}")
+                preview_backups.append({
+                    "row_num": b["row_num"],
+                    "exam_date": b["exam_date"],
+                    "session_name": b["session_name"],
+                    "teacher_name": b["teacher_name"],
+                    "order_num": b["order_num"],
+                    "notes": b["notes"],
+                    "status": "unregistered",
+                    "reason": reason,
+                })
+                continue
+
+            key = (b["exam_date"], b["session_name"])
+            t_low = b["teacher_name"].strip().lower()
+            occ = room_occupants.get(key, {})
+            b_occ = backup_occupants.get(key, {})
+            clash_info = occ.get(t_low)
+            clash_reason = None
+            if clash_info:
+                clash_room, occ_eid, occ_title = clash_info
+                pkg_note = f" (Paket: '{occ_title}')" if occ_eid != eid else ""
+                clash_reason = f"'{b['teacher_name']}' sudah mengawas di '{clash_room}'{pkg_note} pada {b['exam_date']} {b['session_name']}."
+            elif t_low in b_occ and b_occ[t_low][0] != eid:
+                _, b_title = b_occ[t_low]
+                clash_reason = f"'{b['teacher_name']}' sudah menjadi Pengawas Cadangan pada Paket '{b_title}' di {b['exam_date']} {b['session_name']}."
+
+            if clash_reason:
+                conflicts += 1
+                warnings.append(f"Cadangan baris {b['row_num']}: Bentrok — {clash_reason}")
+                preview_backups.append({
+                    "row_num": b["row_num"],
+                    "exam_date": b["exam_date"],
+                    "session_name": b["session_name"],
+                    "teacher_name": b["teacher_name"],
+                    "order_num": b["order_num"],
+                    "notes": b["notes"],
+                    "status": "conflict",
+                    "reason": clash_reason,
+                })
+                continue
+
+            backup_occupants.setdefault(key, {})[t_low] = (eid, target_exam["title"])
+            valid_backups.append(b)
+            preview_backups.append({
+                "row_num": b["row_num"],
+                "exam_date": b["exam_date"],
+                "session_name": b["session_name"],
+                "teacher_name": b["teacher_name"],
+                "order_num": b["order_num"],
+                "notes": b["notes"],
+                "status": "valid",
+            })
+
+        # 5. Jika mode Pratinjau (dry_run=True), kembalikan hasil validasi tanpa mengubah DB
+        if dry_run:
+            return {
+                "success": True,
+                "dry_run": True,
+                "exam_id": eid,
+                "exam_title": target_exam["title"],
+                "message": (
+                    f"Pratinjau selesai untuk '{target_exam['title']}': {len(valid_assignments)} jadwal ruang & {len(valid_backups)} pengawas cadangan siap disimpan "
+                    f"({conflicts} bentrok, {unregistered} bukan pengawas terpilih, {skipped} dilewati)."
+                ),
+                "summary": {
+                    "assignments_saved": len(valid_assignments),
+                    "backups_saved": len(valid_backups),
+                    "skipped": skipped,
+                    "conflicts": conflicts,
+                    "unregistered": unregistered,
+                    "dates_affected": sorted(imported_dates),
+                },
+                "preview_assignments": preview_assignments[:100],
+                "preview_backups": preview_backups[:50],
+                "warnings": warnings[:30],
+            }
+
+        if not valid_assignments and not valid_backups:
             raise HTTPException(
                 status_code=400,
-                detail=f"Jadwal Bentrok: Guru '{tch}' sudah ditugaskan mengawas di ruangan '{clash_room[0]}' pada {req.session_name} ({req.exam_date}). Satu pengawas tidak dapat mengawas di lebih dari satu ruangan pada sesi yang sama."
+                detail=(
+                    "Tidak ada baris jadwal yang dapat disimpan. "
+                    f"Ditemukan {unregistered} baris berisi guru yang belum ditetapkan sebagai Pengawas Ujian dan {conflicts} baris bentrok."
+                ),
             )
 
-        # 3. Validasi Bentrok Pengawas Ruang vs Pengawas Cadangan pada Tanggal & Sesi yang Sama
-        cursor.execute("""
-            SELECT order_num FROM cbt_backup_supervisors
-            WHERE exam_date = ? AND session_name = ? AND teacher_name = ?
-        """, (req.exam_date, req.session_name, tch))
-        clash_backup = cursor.fetchone()
-        if clash_backup:
-            db.close()
+        # 6. Simpan ke Database khusus exam_id ini (dry_run=False) — tidak menyentuh paket ujian lain
+        if replace_existing and imported_dates:
+            placeholders = ",".join(["%s"] * len(imported_dates))
+            cursor.execute(
+                f"DELETE FROM cbt_supervisor_assignments WHERE exam_id = %s AND exam_date IN ({placeholders})",
+                (eid, *imported_dates),
+            )
+            cursor.execute(
+                f"DELETE FROM cbt_backup_supervisors WHERE exam_id = %s AND exam_date IN ({placeholders})",
+                (eid, *imported_dates),
+            )
+
+        for item in valid_assignments:
+            cursor.execute("""
+                INSERT INTO cbt_supervisor_assignments (
+                    exam_id, exam_date, room_name, session_name,
+                    supervisor1_name, supervisor2_name, supervisor3_name, proctor_name, notes
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (exam_id, exam_date, room_name, session_name) DO UPDATE SET
+                    supervisor1_name = EXCLUDED.supervisor1_name,
+                    supervisor2_name = EXCLUDED.supervisor2_name,
+                    supervisor3_name = EXCLUDED.supervisor3_name,
+                    proctor_name = EXCLUDED.proctor_name,
+                    notes = EXCLUDED.notes
+            """, (
+                eid, item["exam_date"], item["room_name"], item["session_name"],
+                item["s1"], item["s2"], item["s3"], item["proctor"], item["notes"],
+            ))
+
+        for b in valid_backups:
+            cursor.execute("""
+                INSERT INTO cbt_backup_supervisors (exam_id, exam_date, session_name, teacher_name, order_num, notes)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                ON CONFLICT (exam_id, exam_date, session_name, teacher_name) DO UPDATE SET
+                    order_num = EXCLUDED.order_num,
+                    notes = EXCLUDED.notes
+            """, (eid, b["exam_date"], b["session_name"], b["teacher_name"], b["order_num"], b["notes"]))
+
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"Gagal mengimpor jadwal pengawas: {str(e)}")
+    finally:
+        db.close()
+
+    return {
+        "success": True,
+        "dry_run": False,
+        "exam_id": eid,
+        "exam_title": target_exam["title"],
+        "message": (
+            f"Jadwal pengawas untuk '{target_exam['title']}' berhasil diimpor! {len(valid_assignments)} penugasan ruang & {len(valid_backups)} pengawas cadangan tersimpan "
+            f"({conflicts} bentrok, {unregistered} bukan pengawas terpilih, {skipped} dilewati)."
+        ),
+        "summary": {
+            "assignments_saved": len(valid_assignments),
+            "backups_saved": len(valid_backups),
+            "skipped": skipped,
+            "conflicts": conflicts,
+            "unregistered": unregistered,
+            "dates_affected": sorted(imported_dates),
+        },
+        "warnings": warnings[:30],
+    }
+
+@router.post("/supervisors")
+def assign_supervisor(req: SupervisorAssignmentRequest, current_user: dict = Depends(require_admin)):
+    db = get_db()
+    try:
+        cursor = db.cursor()
+        resolved_exam_id = req.exam_id
+        if req.id and resolved_exam_id is None:
+            cursor.execute("SELECT exam_id FROM cbt_supervisor_assignments WHERE id = %s", (req.id,))
+            ex_row = cursor.fetchone()
+            if ex_row and ex_row[0] is not None:
+                resolved_exam_id = ex_row[0]
+
+        target_exam = _require_target_exam(cursor, resolved_exam_id)
+        eid = target_exam["id"]
+        sup_lookup = _require_active_selected_supervisors(cursor, eid)
+
+        raw_s1 = req.supervisor1_name.strip() if req.supervisor1_name and req.supervisor1_name.strip() else None
+        raw_s2 = req.supervisor2_name.strip() if req.supervisor2_name and req.supervisor2_name.strip() else None
+        raw_s3 = req.supervisor3_name.strip() if req.supervisor3_name and req.supervisor3_name.strip() else None
+        proctor = req.proctor_name.strip() if req.proctor_name and req.proctor_name.strip() else None
+        notes = req.notes.strip() if req.notes and req.notes.strip() else None
+
+        if not any([raw_s1, raw_s2, raw_s3]):
             raise HTTPException(
                 status_code=400,
-                detail=f"Jadwal Bentrok: Guru '{tch}' sudah terdaftar sebagai Pengawas Cadangan {clash_backup[0]} pada {req.session_name} ({req.exam_date}). Harap batalkan tugas cadangannya terlebih dahulu jika ingin menugaskannya di ruangan."
+                detail="Pilih minimal satu pengawas ruang dari daftar Pengawas Ujian yang telah ditetapkan."
             )
 
-    if req.id:
-        cursor.execute("""
-            UPDATE cbt_supervisor_assignments
-            SET exam_date = ?, room_name = ?, session_name = ?, supervisor1_name = ?, supervisor2_name = ?, supervisor3_name = ?, proctor_name = ?, notes = ?
-            WHERE id = ?
-        """, (req.exam_date, req.room_name, req.session_name, s1, s2, s3, proctor, notes, req.id))
-    else:
-        if target_id:
+        def _validate_selected(raw_name: Optional[str]) -> Optional[str]:
+            if not raw_name:
+                return None
+            matched = _match_teacher(sup_lookup, name=raw_name, nip=raw_name, email=raw_name)
+            if not matched:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Guru '{raw_name}' belum ditetapkan sebagai Pengawas Ujian untuk paket '{target_exam['title']}'. Silakan pilih guru tersebut terlebih dahulu di menu 'Pengawas Ujian'."
+                )
+            return matched["name"]
+
+        s1 = _validate_selected(raw_s1)
+        s2 = _validate_selected(raw_s2)
+        s3 = _validate_selected(raw_s3)
+
+        # 1. Validasi Bentrok Pengawas di Ruangan yang Sama
+        non_empty_sups = [s for s in (s1, s2, s3) if s]
+        if len(non_empty_sups) != len({s.lower() for s in non_empty_sups}):
+            raise HTTPException(
+                status_code=400,
+                detail="Jadwal Bentrok: Guru yang sama tidak dapat dipilih lebih dari satu posisi di ruangan yang sama."
+            )
+
+        # Tentukan ID penugasan yang sedang diproses (khusus dalam paket ujian ini)
+        target_id = req.id
+        if not target_id:
+            cursor.execute("""
+                SELECT id FROM cbt_supervisor_assignments
+                WHERE exam_id = %s AND exam_date = %s AND room_name = %s AND session_name = %s
+            """, (eid, req.exam_date, req.room_name, req.session_name))
+            existing_row = cursor.fetchone()
+            if existing_row:
+                target_id = existing_row[0]
+
+        # 2. Validasi Bentrok Guru Mengawas di Ruangan Lain (termasuk lintas paket aktif/draft)
+        for tch in non_empty_sups:
+            if target_id is not None:
+                cursor.execute("""
+                    SELECT a.room_name, a.exam_id, e.title AS exam_title
+                    FROM cbt_supervisor_assignments a
+                    JOIN cbt_exams e ON a.exam_id = e.id
+                    WHERE LOWER(COALESCE(e.status, 'draft')) IN ('active', 'draft')
+                      AND a.exam_date = %s AND a.session_name = %s
+                      AND a.id != %s
+                      AND (a.supervisor1_name = %s OR a.supervisor2_name = %s OR a.supervisor3_name = %s)
+                    LIMIT 1
+                """, (req.exam_date, req.session_name, target_id, tch, tch, tch))
+            else:
+                cursor.execute("""
+                    SELECT a.room_name, a.exam_id, e.title AS exam_title
+                    FROM cbt_supervisor_assignments a
+                    JOIN cbt_exams e ON a.exam_id = e.id
+                    WHERE LOWER(COALESCE(e.status, 'draft')) IN ('active', 'draft')
+                      AND a.exam_date = %s AND a.session_name = %s
+                      AND (a.supervisor1_name = %s OR a.supervisor2_name = %s OR a.supervisor3_name = %s)
+                    LIMIT 1
+                """, (req.exam_date, req.session_name, tch, tch, tch))
+            clash_room = cursor.fetchone()
+            if clash_room:
+                pkg_note = f" pada Paket '{clash_room['exam_title']}'" if clash_room["exam_id"] != eid else ""
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Jadwal Bentrok: Guru '{tch}' sudah ditugaskan mengawas di ruangan '{clash_room['room_name']}'{pkg_note} pada {req.session_name} ({req.exam_date}). Satu pengawas tidak dapat mengawas di lebih dari satu ruangan pada sesi yang sama."
+                )
+
+            # 3. Validasi Bentrok Pengawas Ruang vs Pengawas Cadangan (termasuk lintas paket aktif/draft)
+            cursor.execute("""
+                SELECT b.order_num, b.exam_id, e.title AS exam_title
+                FROM cbt_backup_supervisors b
+                JOIN cbt_exams e ON b.exam_id = e.id
+                WHERE LOWER(COALESCE(e.status, 'draft')) IN ('active', 'draft')
+                  AND b.exam_date = %s AND b.session_name = %s AND b.teacher_name = %s
+                LIMIT 1
+            """, (req.exam_date, req.session_name, tch))
+            clash_backup = cursor.fetchone()
+            if clash_backup:
+                pkg_note = f" (Paket: '{clash_backup['exam_title']}')" if clash_backup["exam_id"] != eid else ""
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Jadwal Bentrok: Guru '{tch}' sudah terdaftar sebagai Pengawas Cadangan {clash_backup['order_num']}{pkg_note} pada {req.session_name} ({req.exam_date}). Harap batalkan tugas cadangannya terlebih dahulu jika ingin menugaskannya di ruangan."
+                )
+
+        if req.id:
             cursor.execute("""
                 UPDATE cbt_supervisor_assignments
-                SET supervisor1_name = ?, supervisor2_name = ?, supervisor3_name = ?, proctor_name = ?, notes = ?
-                WHERE id = ?
-            """, (s1, s2, s3, proctor, notes, target_id))
+                SET exam_id = %s, exam_date = %s, room_name = %s, session_name = %s,
+                    supervisor1_name = %s, supervisor2_name = %s, supervisor3_name = %s, proctor_name = %s, notes = %s
+                WHERE id = %s
+            """, (eid, req.exam_date, req.room_name, req.session_name, s1, s2, s3, proctor, notes, req.id))
         else:
-            cursor.execute("""
-                INSERT INTO cbt_supervisor_assignments
-                (exam_date, room_name, session_name, supervisor1_name, supervisor2_name, supervisor3_name, proctor_name, notes)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """, (req.exam_date, req.room_name, req.session_name, s1, s2, s3, proctor, notes))
+            if target_id:
+                cursor.execute("""
+                    UPDATE cbt_supervisor_assignments
+                    SET supervisor1_name = %s, supervisor2_name = %s, supervisor3_name = %s, proctor_name = %s, notes = %s
+                    WHERE id = %s
+                """, (s1, s2, s3, proctor, notes, target_id))
+            else:
+                cursor.execute("""
+                    INSERT INTO cbt_supervisor_assignments
+                    (exam_id, exam_date, room_name, session_name, supervisor1_name, supervisor2_name, supervisor3_name, proctor_name, notes)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """, (eid, req.exam_date, req.room_name, req.session_name, s1, s2, s3, proctor, notes))
 
-    db.commit()
-    db.close()
-    return {"success": True, "message": "Penugasan Pengawas & Proktor berhasil disimpan!"}
+        db.commit()
+    finally:
+        db.close()
+    return {"success": True, "exam_id": eid, "message": f"Penugasan Pengawas Ruang untuk '{target_exam['title']}' berhasil disimpan!"}
 
 @router.delete("/supervisors/{assignment_id}")
 def delete_supervisor_assignment(assignment_id: int, current_user: dict = Depends(get_current_user)):
@@ -1388,68 +2577,99 @@ def delete_supervisor_assignment(assignment_id: int, current_user: dict = Depend
     return {"success": True, "message": "Tugas pengawas ruang berhasil dihapus."}
 
 @router.post("/supervisors/backups")
-def add_backup_supervisor(req: BackupSupervisorRequest, current_user: dict = Depends(get_current_user)):
+def add_backup_supervisor(req: BackupSupervisorRequest, current_user: dict = Depends(require_admin)):
     db = get_db()
-    cursor = db.cursor()
-    tch = req.teacher_name.strip()
-
-    # 1. Validasi Bentrok Guru Sedang Mengawas di Ruangan pada Sesi Tersebut
-    cursor.execute("""
-        SELECT room_name FROM cbt_supervisor_assignments
-        WHERE exam_date = ? AND session_name = ?
-          AND (supervisor1_name = ? OR supervisor2_name = ? OR supervisor3_name = ?)
-    """, (req.exam_date, req.session_name, tch, tch, tch))
-    clash_room = cursor.fetchone()
-    if clash_room:
-        db.close()
-        raise HTTPException(
-            status_code=400,
-            detail=f"Jadwal Bentrok: Guru '{tch}' sedang bertugas mengawas di ruangan '{clash_room[0]}' pada {req.session_name} ({req.exam_date}). Tidak dapat ditugaskan sebagai pengawas cadangan pada sesi yang sama."
-        )
-
-    # 2. Validasi Bentrok Guru Sudah Terdaftar Sebagai Cadangan pada Sesi Tersebut
-    if req.id is not None:
-        cursor.execute("""
-            SELECT order_num FROM cbt_backup_supervisors
-            WHERE exam_date = %s AND session_name = %s AND teacher_name = %s
-              AND id != %s
-        """, (req.exam_date, req.session_name, tch, req.id))
-    else:
-        cursor.execute("""
-            SELECT order_num FROM cbt_backup_supervisors
-            WHERE exam_date = %s AND session_name = %s AND teacher_name = %s
-        """, (req.exam_date, req.session_name, tch))
-    clash_backup = cursor.fetchone()
-    if clash_backup:
-        db.close()
-        raise HTTPException(
-            status_code=400,
-            detail=f"Jadwal Bentrok: Guru '{tch}' sudah terdaftar sebagai Cadangan {clash_backup[0]} pada {req.session_name} ({req.exam_date})."
-        )
-
     try:
+        cursor = db.cursor()
+        resolved_exam_id = req.exam_id
+        if req.id and resolved_exam_id is None:
+            cursor.execute("SELECT exam_id FROM cbt_backup_supervisors WHERE id = %s", (req.id,))
+            ex_row = cursor.fetchone()
+            if ex_row and ex_row[0] is not None:
+                resolved_exam_id = ex_row[0]
+
+        target_exam = _require_target_exam(cursor, resolved_exam_id)
+        eid = target_exam["id"]
+        sup_lookup = _require_active_selected_supervisors(cursor, eid)
+
+        raw_tch = (req.teacher_name or "").strip()
+        if not raw_tch:
+            raise HTTPException(status_code=400, detail="Nama guru pengawas cadangan wajib dipilih.")
+        matched = _match_teacher(sup_lookup, name=raw_tch, nip=raw_tch, email=raw_tch)
+        if not matched:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Guru '{raw_tch}' belum ditetapkan sebagai Pengawas Ujian untuk paket '{target_exam['title']}'. Silakan pilih guru tersebut terlebih dahulu di menu 'Pengawas Ujian'."
+            )
+        tch = matched["name"]
+
+        # 1. Validasi Bentrok Guru Sedang Mengawas di Ruangan pada Sesi Tersebut (termasuk lintas paket aktif/draft)
+        cursor.execute("""
+            SELECT a.room_name, a.exam_id, e.title AS exam_title
+            FROM cbt_supervisor_assignments a
+            JOIN cbt_exams e ON a.exam_id = e.id
+            WHERE LOWER(COALESCE(e.status, 'draft')) IN ('active', 'draft')
+              AND a.exam_date = %s AND a.session_name = %s
+              AND (a.supervisor1_name = %s OR a.supervisor2_name = %s OR a.supervisor3_name = %s)
+            LIMIT 1
+        """, (req.exam_date, req.session_name, tch, tch, tch))
+        clash_room = cursor.fetchone()
+        if clash_room:
+            pkg_note = f" pada Paket '{clash_room['exam_title']}'" if clash_room["exam_id"] != eid else ""
+            raise HTTPException(
+                status_code=400,
+                detail=f"Jadwal Bentrok: Guru '{tch}' sedang bertugas mengawas di ruangan '{clash_room['room_name']}'{pkg_note} pada {req.session_name} ({req.exam_date}). Tidak dapat ditugaskan sebagai pengawas cadangan pada sesi yang sama."
+            )
+
+        # 2. Validasi Bentrok Guru Sudah Terdaftar Sebagai Cadangan pada Sesi Tersebut (termasuk lintas paket aktif/draft)
+        if req.id is not None:
+            cursor.execute("""
+                SELECT b.order_num, b.exam_id, e.title AS exam_title
+                FROM cbt_backup_supervisors b
+                JOIN cbt_exams e ON b.exam_id = e.id
+                WHERE LOWER(COALESCE(e.status, 'draft')) IN ('active', 'draft')
+                  AND b.exam_date = %s AND b.session_name = %s AND b.teacher_name = %s
+                  AND b.id != %s
+                LIMIT 1
+            """, (req.exam_date, req.session_name, tch, req.id))
+        else:
+            cursor.execute("""
+                SELECT b.order_num, b.exam_id, e.title AS exam_title
+                FROM cbt_backup_supervisors b
+                JOIN cbt_exams e ON b.exam_id = e.id
+                WHERE LOWER(COALESCE(e.status, 'draft')) IN ('active', 'draft')
+                  AND b.exam_date = %s AND b.session_name = %s AND b.teacher_name = %s
+                LIMIT 1
+            """, (req.exam_date, req.session_name, tch))
+        clash_backup = cursor.fetchone()
+        if clash_backup:
+            pkg_note = f" (Paket: '{clash_backup['exam_title']}')" if clash_backup["exam_id"] != eid else ""
+            raise HTTPException(
+                status_code=400,
+                detail=f"Jadwal Bentrok: Guru '{tch}' sudah terdaftar sebagai Cadangan {clash_backup['order_num']}{pkg_note} pada {req.session_name} ({req.exam_date})."
+            )
+
         if req.id:
             cursor.execute("""
                 UPDATE cbt_backup_supervisors
-                SET exam_date = ?, session_name = ?, teacher_name = ?, order_num = ?, notes = ?
-                WHERE id = ?
-            """, (req.exam_date, req.session_name, tch, req.order_num, req.notes, req.id))
-            msg = f"Pengawas cadangan '{tch}' berhasil diperbarui!"
+                SET exam_id = %s, exam_date = %s, session_name = %s, teacher_name = %s, order_num = %s, notes = %s
+                WHERE id = %s
+            """, (eid, req.exam_date, req.session_name, tch, req.order_num, req.notes, req.id))
+            msg = f"Pengawas cadangan '{tch}' untuk '{target_exam['title']}' berhasil diperbarui!"
         else:
             cursor.execute("""
-                INSERT INTO cbt_backup_supervisors (exam_date, session_name, teacher_name, order_num, notes)
-                VALUES (?, ?, ?, ?, ?)
-            """, (req.exam_date, req.session_name, tch, req.order_num, req.notes))
-            msg = f"Pengawas cadangan '{tch}' berhasil ditambahkan!"
+                INSERT INTO cbt_backup_supervisors (exam_id, exam_date, session_name, teacher_name, order_num, notes)
+                VALUES (%s, %s, %s, %s, %s, %s)
+            """, (eid, req.exam_date, req.session_name, tch, req.order_num, req.notes))
+            msg = f"Pengawas cadangan '{tch}' untuk '{target_exam['title']}' berhasil ditambahkan!"
         db.commit()
-        db.close()
-        return {"success": True, "message": msg}
+        return {"success": True, "exam_id": eid, "message": msg}
     except HTTPException:
-        db.close()
         raise
     except Exception as e:
-        db.close()
         raise HTTPException(status_code=400, detail=f"Gagal menambahkan pengawas cadangan: {str(e)}")
+    finally:
+        db.close()
 
 @router.delete("/supervisors/backups/{backup_id}")
 def delete_backup_supervisor(backup_id: int, current_user: dict = Depends(get_current_user)):
@@ -1461,156 +2681,636 @@ def delete_backup_supervisor(backup_id: int, current_user: dict = Depends(get_cu
     return {"success": True, "message": "Pengawas cadangan berhasil dihapus."}
 
 @router.delete("/supervisors/clear-all")
-def clear_all_supervisors(exam_date: Optional[str] = None, current_user: dict = Depends(get_current_user)):
+def clear_all_supervisors(
+    exam_id: Optional[int] = None,
+    exam_date: Optional[str] = None,
+    current_user: dict = Depends(require_admin),
+):
     db = get_db()
-    cursor = db.cursor()
-    if exam_date:
-        cursor.execute("DELETE FROM cbt_supervisor_assignments WHERE exam_date = ?", (exam_date,))
-        cursor.execute("DELETE FROM cbt_backup_supervisors WHERE exam_date = ?", (exam_date,))
-        msg = f"Seluruh jadwal pengawas pada tanggal {exam_date} berhasil dikosongkan."
-    else:
-        cursor.execute("DELETE FROM cbt_supervisor_assignments")
-        cursor.execute("DELETE FROM cbt_backup_supervisors")
-        msg = "Seluruh penugasan pengawas dan cadangan berhasil dikosongkan."
-    db.commit()
-    db.close()
-    return {"success": True, "message": msg}
+    try:
+        cursor = db.cursor()
+        target_exam = _require_target_exam(cursor, exam_id)
+        eid = target_exam["id"]
+        if exam_date:
+            cursor.execute("DELETE FROM cbt_supervisor_assignments WHERE exam_id = %s AND exam_date = %s", (eid, exam_date))
+            cursor.execute("DELETE FROM cbt_backup_supervisors WHERE exam_id = %s AND exam_date = %s", (eid, exam_date))
+            msg = f"Seluruh jadwal pengawas untuk '{target_exam['title']}' pada tanggal {exam_date} berhasil dikosongkan."
+        else:
+            cursor.execute("DELETE FROM cbt_supervisor_assignments WHERE exam_id = %s", (eid,))
+            cursor.execute("DELETE FROM cbt_backup_supervisors WHERE exam_id = %s", (eid,))
+            msg = f"Seluruh penugasan pengawas dan cadangan untuk '{target_exam['title']}' berhasil dikosongkan."
+        db.commit()
+    finally:
+        db.close()
+    return {"success": True, "exam_id": eid, "message": msg}
+
+@router.get("/supervisors/exclusions")
+def list_supervisor_exclusions(
+    exam_id: Optional[int] = None,
+    current_user: dict = Depends(require_admin),
+):
+    """Daftar aturan pengecualian / pengkondisian jadwal pengawas untuk paket ujian tertentu."""
+    db = get_db()
+    try:
+        cursor = db.cursor()
+        target_exam, _ = _resolve_target_exam(cursor, exam_id, require_manageable=False)
+        if not target_exam:
+            return {"success": True, "exam_id": None, "exclusions": []}
+        eid = target_exam["id"]
+        cursor.execute(
+            """
+            SELECT id, exam_id, teacher_name, rule_type, exam_date, day_of_week, session_name, reason, created_at
+            FROM cbt_supervisor_exclusions
+            WHERE exam_id = %s
+            ORDER BY id DESC
+            """,
+            (eid,),
+        )
+        rows = [dict(r) for r in cursor.fetchall()]
+    finally:
+        db.close()
+    return {"success": True, "exam_id": eid, "exclusions": rows}
+
+
+@router.post("/supervisors/exclusions")
+def add_supervisor_exclusion(
+    req: SupervisorExclusionCreateRequest,
+    current_user: dict = Depends(require_admin),
+):
+    """Menambahkan aturan pengecualian (mis. Guru A jangan dijadwalkan pada Senin Sesi 1) untuk paket ujian tertentu."""
+    db = get_db()
+    try:
+        cursor = db.cursor()
+        target_exam = _require_target_exam(cursor, req.exam_id)
+        eid = target_exam["id"]
+        sup_lookup = _require_active_selected_supervisors(cursor, eid)
+
+        raw_t = (req.teacher_name or "").strip()
+        matched = _match_teacher(sup_lookup, name=raw_t, nip=raw_t, email=raw_t)
+        if not matched:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Guru '{raw_t}' belum ditetapkan sebagai Pengawas Ujian untuk paket '{target_exam['title']}'.",
+            )
+        teacher_name = matched["name"]
+
+        # Pengkondisian hanya berdasarkan TANGGAL yang ada pada jadwal paket ujian ini
+        rule_type = "date"
+        parsed_d = _parse_import_date(req.exam_date)
+        if not parsed_d:
+            raise HTTPException(status_code=400, detail="Pilih tanggal pengecualian yang valid (format YYYY-MM-DD).")
+        exam_dates_allowed = _get_exam_available_dates(cursor, target_exam)
+        if exam_dates_allowed and parsed_d not in exam_dates_allowed:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Tanggal {parsed_d} tidak termasuk dalam jadwal paket ujian '{target_exam['title']}'.",
+            )
+        exam_date_val = parsed_d
+        day_of_week_val = _date_to_id_weekday(parsed_d)
+
+        raw_sess = (req.session_name or "ALL").strip()
+        if raw_sess.upper() == "ALL" or raw_sess.lower() == "semua sesi":
+            session_name = "ALL"
+        else:
+            cursor.execute("SELECT session_name FROM cbt_sessions")
+            sess_canon = {_norm_cell_str(s[0]).lower(): _norm_cell_str(s[0]) for s in cursor.fetchall() if s[0]}
+            session_name = sess_canon.get(raw_sess.lower(), raw_sess)
+
+        reason = (req.reason or "").strip() or None
+
+        cursor.execute(
+            """
+            SELECT id FROM cbt_supervisor_exclusions
+            WHERE exam_id = %s AND teacher_name = %s AND rule_type = %s
+              AND COALESCE(exam_date, '') = %s AND COALESCE(day_of_week, '') = %s AND session_name = %s
+            LIMIT 1
+            """,
+            (eid, teacher_name, rule_type, exam_date_val or "", day_of_week_val or "", session_name),
+        )
+        if cursor.fetchone():
+            raise HTTPException(status_code=400, detail="Aturan pengecualian yang sama sudah terdaftar untuk guru ini.")
+
+        cursor.execute(
+            """
+            INSERT INTO cbt_supervisor_exclusions
+            (exam_id, teacher_name, rule_type, exam_date, day_of_week, session_name, reason)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            RETURNING id, exam_id, teacher_name, rule_type, exam_date, day_of_week, session_name, reason, created_at
+            """,
+            (eid, teacher_name, rule_type, exam_date_val, day_of_week_val, session_name, reason),
+        )
+        created = dict(cursor.fetchone())
+        db.commit()
+    finally:
+        db.close()
+
+    return {"success": True, "message": f"Aturan pengecualian untuk '{teacher_name}' berhasil ditambahkan.", "exclusion": created}
+
+
+@router.delete("/supervisors/exclusions/{exclusion_id}")
+def delete_supervisor_exclusion(
+    exclusion_id: int,
+    current_user: dict = Depends(require_admin),
+):
+    """Menghapus satu aturan pengecualian jadwal pengawas."""
+    db = get_db()
+    try:
+        cursor = db.cursor()
+        cursor.execute("DELETE FROM cbt_supervisor_exclusions WHERE id = %s", (exclusion_id,))
+        db.commit()
+    finally:
+        db.close()
+    return {"success": True, "message": "Aturan pengecualian berhasil dihapus."}
+
+
+def _time_to_min(t: Optional[str]) -> Optional[int]:
+    try:
+        hh, mm = str(t).strip()[:5].split(":")
+        return int(hh) * 60 + int(mm)
+    except Exception:
+        return None
+
+
+def _compute_slot_participants(
+    cursor, eid: int, dates: list[str], rooms: list[str], session_rows: list[dict]
+) -> tuple[dict[tuple[str, str, str], int], bool]:
+    """
+    Menghitung jumlah peserta yang BENAR-BENAR ujian di setiap (tanggal, sesi, ruangan) untuk paket `eid`:
+    siswa yang dialokasikan di ruangan/sesi tersebut DAN kelasnya menjadi sasaran mapel paket ini
+    yang waktunya bertepatan dengan sesi tersebut.
+    Mengembalikan (peta_jumlah_peserta, data_tersedia). Jika belum ada alokasi siswa sama sekali,
+    data_tersedia = False sehingga pemanggil memakai jumlah pengawas default.
+    """
+    import json as _json
+
+    cursor.execute("SELECT room_name, session_name, class_name FROM cbt_student_allocations")
+    allocs = [dict(r) for r in cursor.fetchall()]
+    if not allocs:
+        return {}, False
+
+    d_placeholders = ",".join(["%s"] * len(dates))
+    cursor.execute(
+        f"""
+        SELECT exam_date, start_time, end_time, target_classes
+        FROM cbt_exam_subjects
+        WHERE exam_id = %s AND exam_date IN ({d_placeholders})
+        """,
+        (eid, *dates),
+    )
+    subjects = [dict(r) for r in cursor.fetchall()]
+
+    # Roster per (ruangan, sesi) mengikuti logika halaman pengawas ruang
+    by_room: dict[str, list[dict]] = {}
+    for a in allocs:
+        by_room.setdefault((a.get("room_name") or "").strip(), []).append(a)
+
+    def roster(rm: str, sess: str) -> list[dict]:
+        # Sama dengan logika halaman Pengawas Ruang: siswa sesi ini + siswa "Semua Sesi";
+        # jika ruangan tidak punya alokasi khusus sesi ini, seluruh siswa ruangan dianggap hadir.
+        items = by_room.get(rm, [])
+        has_sess = any((a.get("session_name") or "").strip() == sess for a in items)
+        if not has_sess:
+            return items
+        return [a for a in items if (a.get("session_name") or "").strip() in (sess, "", "Semua Sesi")]
+
+    result: dict[tuple[str, str, str], int] = {}
+    for d in dates:
+        subs_today = [s for s in subjects if s.get("exam_date") == d]
+        if not subs_today:
+            # Belum ada mapel terjadwal di tanggal ini -> tidak bisa dihitung, pakai jumlah pengawas default
+            continue
+        for srow in session_rows:
+            sess = srow["session_name"]
+            s_start, s_end = _time_to_min(srow.get("start_time")), _time_to_min(srow.get("end_time"))
+
+            # Mapel paket ini yang waktunya bertepatan dengan sesi
+            target_all = False
+            target_classes: set[str] = set()
+            for sub in subs_today:
+                b_start, b_end = _time_to_min(sub.get("start_time")), _time_to_min(sub.get("end_time"))
+                if s_start is not None and b_start is not None:
+                    e1 = s_end if s_end is not None else s_start + 1
+                    e2 = b_end if b_end is not None else b_start + 1
+                    if not (b_start < e1 and e2 > s_start):
+                        continue
+                try:
+                    t_cls = _json.loads(sub.get("target_classes") or "[]")
+                except Exception:
+                    t_cls = []
+                if not t_cls or any(str(c).strip().lower() == "all" for c in t_cls):
+                    target_all = True
+                else:
+                    target_classes.update(str(c).strip().lower() for c in t_cls)
+
+            for rm in rooms:
+                people = roster(rm, sess)
+                if target_all:
+                    cnt = len(people)
+                else:
+                    cnt = sum(1 for p in people if (p.get("class_name") or "").strip().lower() in target_classes)
+                result[(d, sess, rm)] = cnt
+    return result, True
+
 
 @router.post("/supervisors/auto-assign")
-def auto_assign_supervisors(req: AutoAssignSupervisorsRequest, current_user: dict = Depends(get_current_user)):
+def auto_assign_supervisors(req: AutoAssignSupervisorsRequest, current_user: dict = Depends(require_admin)):
     db = get_db()
-    cursor = db.cursor()
+    try:
+        cursor = db.cursor()
 
-    # 1. Tentukan tanggal ujian yang akan di-plot
-    dates = req.exam_dates
-    if not dates or len(dates) == 0:
-        cursor.execute("""
-            SELECT DISTINCT exam_date FROM (
-                SELECT exam_date FROM cbt_sas_schedules
-                UNION
-                SELECT exam_date FROM cbt_exam_subjects WHERE exam_date IS NOT NULL
-                UNION
-                SELECT exam_date FROM cbt_supervisor_assignments
-            ) AS sub WHERE exam_date IS NOT NULL AND exam_date != ''
-            ORDER BY exam_date ASC
-        """)
-        dates = [r[0] for r in cursor.fetchall() if r[0]]
-    if not dates:
-        dates = [datetime.now().strftime("%Y-%m-%d")]
+        # 0. Prasyarat wajib: paket ujian & daftar guru Pengawas Ujian untuk paket tersebut harus tersedia
+        target_exam = _require_target_exam(cursor, req.exam_id)
+        eid = target_exam["id"]
+        sup_lookup = _require_active_selected_supervisors(cursor, eid)
 
-    # 2. Ambil master Ruangan
-    cursor.execute("SELECT name FROM cbt_rooms ORDER BY name ASC")
-    rooms = [r[0] for r in cursor.fetchall()]
-    if not rooms:
-        db.close()
-        raise HTTPException(status_code=400, detail="Belum ada Ruang Lab yang terdaftar. Tambahkan ruang lab terlebih dahulu.")
+        # 1. Tentukan tanggal ujian milik paket ujian ini yang akan di-plot
+        dates = req.exam_dates
+        if not dates or len(dates) == 0:
+            dates = _get_exam_available_dates(cursor, target_exam)
+        if not dates:
+            dates = [datetime.now().strftime("%Y-%m-%d")]
 
-    # 3. Ambil master Sesi
-    cursor.execute("SELECT session_name FROM cbt_sessions ORDER BY start_time ASC")
-    sessions = [r[0] for r in cursor.fetchall()]
-    if not sessions:
-        db.close()
-        raise HTTPException(status_code=400, detail="Belum ada Sesi Ujian yang terdaftar. Tambahkan sesi terlebih dahulu.")
+        # 2. Ambil master Ruangan
+        cursor.execute("SELECT name FROM cbt_rooms ORDER BY name ASC")
+        rooms = [r[0] for r in cursor.fetchall()]
+        if not rooms:
+            raise HTTPException(status_code=400, detail="Belum ada Ruang Lab yang terdaftar. Tambahkan ruang lab terlebih dahulu.")
 
-    # 4. Ambil daftar Guru yang siap ditugaskan
-    teachers = req.selected_teachers
-    if not teachers or len(teachers) == 0:
-        cursor.execute("SELECT teacher_name FROM cbt_selected_supervisors WHERE is_active = 1 ORDER BY teacher_name ASC")
-        selected_sup = [r[0] for r in cursor.fetchall() if r[0]]
-        if selected_sup:
-            teachers = selected_sup
+        # 3. Ambil master Sesi
+        cursor.execute("SELECT session_name, start_time, end_time FROM cbt_sessions ORDER BY start_time ASC")
+        session_rows = [dict(r) for r in cursor.fetchall()]
+        sessions = [r["session_name"] for r in session_rows]
+        if not sessions:
+            raise HTTPException(status_code=400, detail="Belum ada Sesi Ujian yang terdaftar. Tambahkan sesi terlebih dahulu.")
+
+        # 4. Ambil daftar Guru khusus dari Pengawas Ujian terpilih pada paket ini (tanpa fallback ke seluruh guru)
+        if req.selected_teachers and len(req.selected_teachers) > 0:
+            validated_teachers = []
+            for raw_t in req.selected_teachers:
+                matched = _match_teacher(sup_lookup, name=raw_t, nip=raw_t, email=raw_t)
+                if not matched:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Guru '{raw_t}' belum ditetapkan sebagai Pengawas Ujian untuk paket '{target_exam['title']}'. Silakan pilih guru tersebut terlebih dahulu di menu 'Pengawas Ujian'."
+                    )
+                if matched["name"] not in validated_teachers:
+                    validated_teachers.append(matched["name"])
+            teachers = validated_teachers
         else:
-            cursor.execute("SELECT name FROM cbt_synced_teachers ORDER BY name ASC")
-            teachers = [r[0] for r in cursor.fetchall() if r[0]]
+            teachers = [s["name"] for s in sup_lookup["supervisors"]]
 
-    if not teachers:
-        db.close()
-        raise HTTPException(status_code=400, detail="Belum ada data guru. Silakan sinkronkan data guru dari SIAK.")
+        # 5. Parameter pembagian
+        sup_per_room = min(max(req.supervisors_per_room, 1), 3)
+        backup_count = max(req.backup_count_per_session, 0)
 
-    # 5. Parameter pembagian
-    sup_per_room = min(max(req.supervisors_per_room, 1), 3)
-    backup_count = max(req.backup_count_per_session, 0)
-    proctors = req.proctors_pool or ["Ahmad Fauzi, S.Kom.", "Proktor Lab 1", "Proktor Lab 2", "Proktor Lab 3"]
+        # 5b. Kebutuhan pengawas per (tanggal, sesi, ruangan) berdasarkan jumlah peserta aktual:
+        #     0 peserta -> tanpa pengawas, 1..batas -> 1 pengawas, > batas -> sup_per_room pengawas
+        single_max = max(int(req.single_supervisor_max_participants or 0), 0)
+        participants_map: dict[tuple[str, str, str], int] = {}
+        participants_available = False
+        if req.adjust_by_participants:
+            participants_map, participants_available = _compute_slot_participants(
+                cursor, eid, list(dates), rooms, session_rows
+            )
 
-    # Inisialisasi hitungan beban tugas guru
-    duty_counts = {t: 0 for t in teachers}
+        def slot_need(d: str, sess: str, rm: str) -> int:
+            if not req.adjust_by_participants or not participants_available:
+                return sup_per_room
+            cnt = participants_map.get((d, sess, rm))
+            if cnt is None:
+                return sup_per_room
+            if cnt <= 0:
+                return 0
+            if cnt <= single_max:
+                return min(1, sup_per_room)
+            return sup_per_room
 
-    # Hapus jadwal sebelumnya untuk tanggal-tanggal terpilih jika replace_existing
-    if req.replace_existing:
+        slot_needs = {(d, sess, rm): slot_need(d, sess, rm) for d in dates for sess in sessions for rm in rooms}
+
+        # 6. Kumpulkan aturan pengecualian (tersimpan di DB + ad-hoc dari request)
+        exclusion_rules: list[dict] = []
+        if req.use_saved_exclusions:
+            cursor.execute(
+                """
+                SELECT teacher_name, rule_type, exam_date, day_of_week, session_name, reason
+                FROM cbt_supervisor_exclusions
+                WHERE exam_id = %s
+                """,
+                (eid,),
+            )
+            exclusion_rules.extend([dict(r) for r in cursor.fetchall()])
+
+        if req.exclusions:
+            for ex_item in req.exclusions:
+                matched = _match_teacher(sup_lookup, name=ex_item.teacher_name, nip=ex_item.teacher_name, email=ex_item.teacher_name)
+                if not matched:
+                    continue
+                r_type = "date"
+                exclusion_rules.append({
+                    "teacher_name": matched["name"],
+                    "rule_type": r_type,
+                    "exam_date": _parse_import_date(ex_item.exam_date),
+                    "day_of_week": _date_to_id_weekday(ex_item.exam_date or ""),
+                    "session_name": (ex_item.session_name or "ALL").strip(),
+                    "reason": ex_item.reason,
+                })
+
+        # Peta guru yang dikecualikan pada setiap slot (exam_date, session_name)
+        excluded_map: dict[tuple[str, str], set[str]] = {}
         for d in dates:
-            cursor.execute("DELETE FROM cbt_supervisor_assignments WHERE exam_date = ?", (d,))
-            cursor.execute("DELETE FROM cbt_backup_supervisors WHERE exam_date = ?", (d,))
+            d_day = _date_to_id_weekday(d).lower()
+            for sess in sessions:
+                sess_low = sess.strip().lower()
+                blocked_here: set[str] = set()
+                for rule in exclusion_rules:
+                    r_sess = (rule.get("session_name") or "ALL").strip()
+                    sess_match = (r_sess.upper() == "ALL" or r_sess.lower() == "semua sesi" or r_sess.lower() == sess_low)
+                    if not sess_match:
+                        continue
+                    # Pengkondisian hanya berbasis tanggal jadwal ujian
+                    if rule.get("exam_date") == d:
+                        blocked_here.add(rule["teacher_name"].strip().lower())
+                if blocked_here:
+                    excluded_map[(d, sess)] = blocked_here
 
-    total_room_assignments = 0
-    total_backups_assigned = 0
+        # Muat guru yang sudah sibuk di paket ujian LAIN (aktif/draft) pada tanggal & sesi terpilih agar tidak bentrok lintas paket
+        cross_pkg_busy: dict[tuple[str, str], set[str]] = {}
+        d_placeholders = ",".join(["%s"] * len(dates))
+        cursor.execute(f"""
+            SELECT a.exam_date, a.session_name, a.supervisor1_name, a.supervisor2_name, a.supervisor3_name
+            FROM cbt_supervisor_assignments a
+            JOIN cbt_exams e ON a.exam_id = e.id
+            WHERE LOWER(COALESCE(e.status, 'draft')) IN ('active', 'draft')
+              AND a.exam_id != %s
+              AND a.exam_date IN ({d_placeholders})
+        """, (eid, *dates))
+        for r in cursor.fetchall():
+            k = (r["exam_date"], r["session_name"])
+            for sf in ("supervisor1_name", "supervisor2_name", "supervisor3_name"):
+                if r.get(sf):
+                    cross_pkg_busy.setdefault(k, set()).add(r[sf].strip().lower())
+        cursor.execute(f"""
+            SELECT b.exam_date, b.session_name, b.teacher_name
+            FROM cbt_backup_supervisors b
+            JOIN cbt_exams e ON b.exam_id = e.id
+            WHERE LOWER(COALESCE(e.status, 'draft')) IN ('active', 'draft')
+              AND b.exam_id != %s
+              AND b.exam_date IN ({d_placeholders})
+        """, (eid, *dates))
+        for r in cursor.fetchall():
+            k = (r["exam_date"], r["session_name"])
+            if r.get("teacher_name"):
+                cross_pkg_busy.setdefault(k, set()).add(r["teacher_name"].strip().lower())
 
-    # Algoritma Rotasi Bergilir & Anti-Bentrok Sesi
-    for d in dates:
-        for sess in sessions:
-            assigned_this_session = set()
+        # 7. Algoritma Multi-Trial Fair & Anti-Monotony Optimizer
+        # Memaksimalkan: (1) keadilan beban total/ruang/harian, (2) rotasi ruangan agar tidak monoton,
+        # (3) variasi pasangan Pengawas 1 & Pengawas 2 agar tidak monoton, serta menghormati pengecualian.
+        NUM_TRIALS = 15
+        best_trial = None
 
-            # A. Plotting Pengawas Ruangan
-            for rm_idx, rm in enumerate(rooms):
-                # Cari guru yang belum ditugaskan pada sesi ini
-                available = [t for t in teachers if t not in assigned_this_session]
-                # Urutkan berdasarkan beban terendah, dengan jitter acak agar variatif
-                available.sort(key=lambda t: (duty_counts[t], random.random()))
+        for _ in range(NUM_TRIALS):
+            total_duty = {t: 0 for t in teachers}
+            room_duty = {t: 0 for t in teachers}
+            backup_duty = {t: 0 for t in teachers}
+            daily_duty: dict[tuple[str, str], int] = {}
+            room_visits: dict[tuple[str, str], int] = {}
+            last_room: dict[str, Optional[str]] = {t: None for t in teachers}
+            pair_counts: dict[tuple[str, str], int] = {}
 
-                chosen_supervisors = []
-                for _ in range(sup_per_room):
-                    if available:
-                        chosen = available.pop(0)
-                        chosen_supervisors.append(chosen)
-                        assigned_this_session.add(chosen)
-                        duty_counts[chosen] += 1
+            trial_rooms: list[tuple[str, str, str, str, Optional[str], Optional[str]]] = []
+            trial_backups: list[tuple[str, str, str, int]] = []
+            trial_shortages: list[str] = []
+            unfilled_slots = 0
 
-                s1 = chosen_supervisors[0] if len(chosen_supervisors) > 0 else "-"
-                s2 = chosen_supervisors[1] if len(chosen_supervisors) > 1 else None
-                s3 = chosen_supervisors[2] if len(chosen_supervisors) > 2 else None
+            for d in dates:
+                for sess in sessions:
+                    assigned_this_session = (
+                        set(cross_pkg_busy.get((d, sess), set()))
+                        | set(excluded_map.get((d, sess), set()))
+                    )
 
-                cursor.execute("""
-                    INSERT INTO cbt_supervisor_assignments
-                    (exam_date, room_name, session_name, supervisor1_name, supervisor2_name, supervisor3_name, proctor_name, notes)
-                    VALUES (%s, %s, %s, %s, %s, %s, NULL, NULL)
-                    ON CONFLICT (exam_date, room_name, session_name) DO UPDATE SET
-                        supervisor1_name = EXCLUDED.supervisor1_name,
-                        supervisor2_name = EXCLUDED.supervisor2_name,
-                        supervisor3_name = EXCLUDED.supervisor3_name,
-                        proctor_name = NULL,
-                        notes = NULL
-                """, (d, rm, sess, s1, s2, s3))
-                total_room_assignments += 1
+                    # Acak urutan ruangan tiap sesi agar rotasi ruangan tidak bias urutan alfabet
+                    rooms_order = list(rooms)
+                    random.shuffle(rooms_order)
 
-            # B. Plotting Pengawas Cadangan / Standby (Sekretariat Panitia)
-            if backup_count > 0:
-                backup_avail = [t for t in teachers if t not in assigned_this_session]
-                backup_avail.sort(key=lambda t: (duty_counts[t], random.random()))
+                    # A. Plotting Pengawas Ruangan
+                    for rm in rooms_order:
+                        need = slot_needs.get((d, sess, rm), sup_per_room)
+                        if need <= 0:
+                            # Ruangan kosong pada sesi ini (tidak ada peserta) -> tidak perlu pengawas
+                            continue
+                        chosen_supervisors: list[str] = []
+                        for _slot in range(need):
+                            candidates = [
+                                t for t in teachers
+                                if t.strip().lower() not in assigned_this_session
+                            ]
+                            if not candidates:
+                                unfilled_slots += 1
+                                break
 
-                for b_idx in range(1, backup_count + 1):
-                    if backup_avail:
-                        chosen_backup = backup_avail.pop(0)
-                        assigned_this_session.add(chosen_backup)
-                        duty_counts[chosen_backup] += 1
+                            best_cand = None
+                            best_cost = None
+                            for t in candidates:
+                                pair_pen = sum(
+                                    pair_counts.get((min(t, p), max(t, p)), 0)
+                                    for p in chosen_supervisors
+                                )
+                                r_visits = room_visits.get((t, rm), 0)
+                                consec_pen = 1 if last_room.get(t) == rm else 0
+                                d_cnt = daily_duty.get((t, d), 0)
 
-                        cursor.execute("""
-                            INSERT INTO cbt_backup_supervisors
-                            (exam_date, session_name, teacher_name, order_num, notes)
-                            VALUES (%s, %s, %s, %s, 'Pengawas Cadangan (Standby Sekretariat)')
-                            ON CONFLICT (exam_date, session_name, teacher_name) DO UPDATE SET
-                                order_num = EXCLUDED.order_num,
-                                notes = EXCLUDED.notes
-                        """, (d, sess, chosen_backup, b_idx))
-                        total_backups_assigned += 1
+                                cost = (
+                                    total_duty[t] * 120.0
+                                    + room_duty[t] * 30.0
+                                    + d_cnt * 20.0
+                                    + pair_pen * 80.0
+                                    + r_visits * 55.0
+                                    + consec_pen * 40.0
+                                    + random.random() * 2.5
+                                )
+                                if best_cost is None or cost < best_cost:
+                                    best_cost = cost
+                                    best_cand = t
 
-    db.commit()
-    db.close()
+                            if best_cand is not None:
+                                for prev_p in chosen_supervisors:
+                                    pk = (min(best_cand, prev_p), max(best_cand, prev_p))
+                                    pair_counts[pk] = pair_counts.get(pk, 0) + 1
+                                chosen_supervisors.append(best_cand)
+                                assigned_this_session.add(best_cand.strip().lower())
+                                total_duty[best_cand] += 1
+                                room_duty[best_cand] += 1
+                                daily_duty[(best_cand, d)] = daily_duty.get((best_cand, d), 0) + 1
+                                room_visits[(best_cand, rm)] = room_visits.get((best_cand, rm), 0) + 1
+                                last_room[best_cand] = rm
+
+                        if len(chosen_supervisors) < need:
+                            trial_shortages.append(
+                                f"{d} ({sess}) — {rm}: hanya terisi {len(chosen_supervisors)}/{need} pengawas."
+                            )
+
+                        s1 = chosen_supervisors[0] if len(chosen_supervisors) > 0 else "-"
+                        s2 = chosen_supervisors[1] if len(chosen_supervisors) > 1 else None
+                        s3 = chosen_supervisors[2] if len(chosen_supervisors) > 2 else None
+                        trial_rooms.append((d, rm, sess, s1, s2, s3))
+
+                    # B. Plotting Pengawas Cadangan / Standby (Sekretariat Panitia)
+                    #    Dilewati jika seluruh ruangan pada sesi ini kosong (tidak ada ujian berlangsung)
+                    session_active = any(slot_needs.get((d, sess, r), sup_per_room) > 0 for r in rooms)
+                    if backup_count > 0 and session_active:
+                        for b_idx in range(1, backup_count + 1):
+                            backup_avail = [
+                                t for t in teachers
+                                if t.strip().lower() not in assigned_this_session
+                            ]
+                            if not backup_avail:
+                                break
+                            chosen_backup = min(
+                                backup_avail,
+                                key=lambda t: (
+                                    total_duty[t] * 120.0
+                                    + backup_duty[t] * 45.0
+                                    + daily_duty.get((t, d), 0) * 20.0
+                                    + random.random() * 2.5
+                                ),
+                            )
+                            assigned_this_session.add(chosen_backup.strip().lower())
+                            total_duty[chosen_backup] += 1
+                            backup_duty[chosen_backup] += 1
+                            daily_duty[(chosen_backup, d)] = daily_duty.get((chosen_backup, d), 0) + 1
+                            trial_backups.append((d, sess, chosen_backup, b_idx))
+
+            # Evaluasi kualitas jadwal hasil trial ini
+            duties_vals = list(total_duty.values())
+            spread = (max(duties_vals) - min(duties_vals)) if duties_vals else 0
+            repeat_rooms = sum(max(0, c - 1) for c in room_visits.values())
+            repeat_pairs = sum(max(0, c - 1) for c in pair_counts.values())
+            daily_overload = sum(max(0, c - 1) for c in daily_duty.values())
+
+            trial_score = (
+                unfilled_slots * 10000
+                + spread * 1000
+                + repeat_pairs * 85
+                + repeat_rooms * 55
+                + daily_overload * 15
+            )
+
+            if best_trial is None or trial_score < best_trial["score"]:
+                best_trial = {
+                    "score": trial_score,
+                    "rooms": trial_rooms,
+                    "backups": trial_backups,
+                    "duty_counts": total_duty,
+                    "shortages": trial_shortages,
+                    "metrics": {
+                        "min_duty": min(duties_vals) if duties_vals else 0,
+                        "max_duty": max(duties_vals) if duties_vals else 0,
+                        "fairness_spread": spread,
+                        "unique_pairs": len(pair_counts),
+                        "repeated_pairs": repeat_pairs,
+                        "repeated_rooms": repeat_rooms,
+                        "exclusions_applied": len(exclusion_rules),
+                    },
+                }
+
+        # 7b. Verifikasi akhir: pastikan tidak ada guru yang dikecualikan ikut terjadwal
+        for d, rm, sess, s1, s2, s3 in best_trial["rooms"]:
+            blocked = excluded_map.get((d, sess), set())
+            for p in (s1, s2, s3):
+                if p and p != "-" and p.strip().lower() in blocked:
+                    raise HTTPException(status_code=500, detail=f"Validasi gagal: '{p}' dikecualikan pada {d} {sess}.")
+        for d, sess, chosen_backup, _ in best_trial["backups"]:
+            if chosen_backup.strip().lower() in excluded_map.get((d, sess), set()):
+                raise HTTPException(status_code=500, detail=f"Validasi gagal: '{chosen_backup}' dikecualikan pada {d} {sess}.")
+
+        # 8. Simpan jadwal terbaik ke PostgreSQL
+        # Seluruh ruangan & sesi pada tanggal terpilih di-plot ulang, sehingga data cadangan lama
+        # pada tanggal tersebut selalu dibersihkan agar tidak tersisa guru yang sudah dikecualikan.
+        for d in dates:
+            if req.replace_existing:
+                cursor.execute("DELETE FROM cbt_supervisor_assignments WHERE exam_id = %s AND exam_date = %s", (eid, d))
+            cursor.execute("DELETE FROM cbt_backup_supervisors WHERE exam_id = %s AND exam_date = %s", (eid, d))
+
+        # Ruangan tanpa peserta pada sesi tertentu: hapus penugasan lama agar tidak tersisa
+        for (d, sess, rm), need in slot_needs.items():
+            if need <= 0:
+                cursor.execute(
+                    "DELETE FROM cbt_supervisor_assignments WHERE exam_id = %s AND exam_date = %s AND session_name = %s AND room_name = %s",
+                    (eid, d, sess, rm),
+                )
+
+        for d, rm, sess, s1, s2, s3 in best_trial["rooms"]:
+            p_cnt = participants_map.get((d, sess, rm)) if (req.adjust_by_participants and participants_available) else None
+            slot_note = f"{p_cnt} peserta" if p_cnt is not None else None
+            cursor.execute("""
+                INSERT INTO cbt_supervisor_assignments
+                (exam_id, exam_date, room_name, session_name, supervisor1_name, supervisor2_name, supervisor3_name, proctor_name, notes)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, NULL, %s)
+                ON CONFLICT (exam_id, exam_date, room_name, session_name) DO UPDATE SET
+                    supervisor1_name = EXCLUDED.supervisor1_name,
+                    supervisor2_name = EXCLUDED.supervisor2_name,
+                    supervisor3_name = EXCLUDED.supervisor3_name,
+                    proctor_name = NULL,
+                    notes = EXCLUDED.notes
+            """, (eid, d, rm, sess, s1, s2, s3, slot_note))
+
+        for d, sess, chosen_backup, b_idx in best_trial["backups"]:
+            cursor.execute("""
+                INSERT INTO cbt_backup_supervisors
+                (exam_id, exam_date, session_name, teacher_name, order_num, notes)
+                VALUES (%s, %s, %s, %s, %s, 'Pengawas Cadangan (Standby Sekretariat)')
+                ON CONFLICT (exam_id, exam_date, session_name, teacher_name) DO UPDATE SET
+                    order_num = EXCLUDED.order_num,
+                    notes = EXCLUDED.notes
+            """, (eid, d, sess, chosen_backup, b_idx))
+
+        db.commit()
+    finally:
+        db.close()
+
+    m = dict(best_trial["metrics"])
+    total_room_assignments = len(best_trial["rooms"])
+    total_backups_assigned = len(best_trial["backups"])
+    duty_counts = best_trial["duty_counts"]
+    shortages = best_trial["shortages"]
+
+    adjusted = bool(req.adjust_by_participants and participants_available)
+    m["participants_adjusted"] = adjusted
+    m["participants_data_available"] = participants_available
+    m["single_supervisor_max_participants"] = single_max
+    m["rooms_empty"] = sum(1 for v in slot_needs.values() if v <= 0) if adjusted else 0
+    m["rooms_reduced"] = sum(1 for v in slot_needs.values() if 0 < v < sup_per_room) if adjusted else 0
+    m["rooms_full"] = sum(1 for v in slot_needs.values() if v >= sup_per_room)
+
+    summary_note = (
+        f"Beban merata {m['min_duty']}–{m['max_duty']} sesi/guru, "
+        f"{m['unique_pairs']} kombinasi pasangan pengawas, "
+        f"{m['exclusions_applied']} aturan pengecualian diterapkan."
+    )
+    if adjusted:
+        summary_note += (
+            f" Penyesuaian peserta: {m['rooms_reduced']} ruang cukup 1 pengawas, "
+            f"{m['rooms_empty']} ruang kosong tanpa pengawas."
+        )
+    elif req.adjust_by_participants and not participants_available:
+        summary_note += " Data alokasi siswa belum ada, sehingga seluruh ruangan memakai jumlah pengawas default."
+    if shortages:
+        summary_note += f" ({len(shortages)} slot kekurangan pengawas karena keterbatasan guru tersedia)."
 
     return {
         "success": True,
-        "message": f"Berhasil menugaskan pengawas secara otomatis untuk {len(dates)} tanggal! Terisi {total_room_assignments} ruangan dan {total_backups_assigned} pengawas cadangan.",
+        "exam_id": eid,
+        "exam_title": target_exam["title"],
+        "message": (
+            f"Berhasil menjadwalkan {len(teachers)} pengawas terpilih untuk '{target_exam['title']}' "
+            f"({total_room_assignments} ruangan, {total_backups_assigned} cadangan). {summary_note}"
+        ),
         "total_room_assignments": total_room_assignments,
         "total_backups_assigned": total_backups_assigned,
-        "duty_counts": duty_counts
+        "duty_counts": duty_counts,
+        "quality_metrics": m,
+        "shortage_warnings": shortages[:20],
     }
 
 # -------------------------------------------------------------
@@ -1749,14 +3449,16 @@ def get_my_supervisor_status(current_user: dict = Depends(get_current_user)):
     cursor.execute("SELECT session_name, start_time, end_time FROM cbt_sessions")
     sessions_map = {s["session_name"]: dict(s) for s in cursor.fetchall()}
 
-    # Jika admin, admin punya akses penuh ke semua penugasan ruangan
+    # Jika admin, admin punya akses penuh ke semua penugasan ruangan pada paket ujian yang sedang aktif
     if is_admin:
         cursor.execute("""
-            SELECT id, exam_date, room_name, session_name,
-                   supervisor1_name, supervisor2_name, supervisor3_name,
-                   proctor_name, notes
-            FROM cbt_supervisor_assignments
-            ORDER BY exam_date ASC, session_name ASC, room_name ASC
+            SELECT a.id, a.exam_id, e.title AS exam_title, a.exam_date, a.room_name, a.session_name,
+                   a.supervisor1_name, a.supervisor2_name, a.supervisor3_name,
+                   a.proctor_name, a.notes
+            FROM cbt_supervisor_assignments a
+            JOIN cbt_exams e ON a.exam_id = e.id
+            WHERE LOWER(COALESCE(e.status, '')) = 'active'
+            ORDER BY a.exam_date ASC, a.session_name ASC, a.room_name ASC
         """)
         all_assignments = [dict(r) for r in cursor.fetchall()]
 
@@ -1794,49 +3496,53 @@ def get_my_supervisor_status(current_user: dict = Depends(get_current_user)):
             "is_exam_completed": is_exam_completed
         }
 
-    # Untuk Guru: Ambil jadwal penugasan ruang menggunakan pencocokan cerdas
+    # Untuk Guru: Ambil jadwal penugasan ruang khusus paket ujian yang berstatus AKTIF
     matched_names = get_teacher_matched_names(current_user, cursor)
     col_checks = []
     col_params = []
     for n in matched_names:
         for col in ["supervisor1_name", "supervisor2_name", "supervisor3_name", "proctor_name"]:
             col_checks.append(f"""
-                ({col} IS NOT NULL AND TRIM({col}) != '' AND (
-                    LOWER(TRIM({col})) = LOWER(TRIM(%s))
-                    OR LOWER(TRIM(%s)) LIKE CONCAT('%%', LOWER(TRIM({col})), '%%')
-                    OR LOWER(TRIM({col})) LIKE CONCAT('%%', LOWER(TRIM(%s)), '%%')
+                (a.{col} IS NOT NULL AND TRIM(a.{col}) != '' AND (
+                    LOWER(TRIM(a.{col})) = LOWER(TRIM(%s))
+                    OR LOWER(TRIM(%s)) LIKE CONCAT('%%', LOWER(TRIM(a.{col})), '%%')
+                    OR LOWER(TRIM(a.{col})) LIKE CONCAT('%%', LOWER(TRIM(%s)), '%%')
                 ))
             """)
             col_params.extend([n, n, n])
     where_assign = " OR ".join(col_checks) if col_checks else "1=0"
     cursor.execute(f"""
-        SELECT id, exam_date, room_name, session_name,
-               supervisor1_name, supervisor2_name, supervisor3_name,
-               proctor_name, notes
-        FROM cbt_supervisor_assignments
-        WHERE {where_assign}
-        ORDER BY exam_date ASC, session_name ASC, room_name ASC
+        SELECT a.id, a.exam_id, e.title AS exam_title, a.exam_date, a.room_name, a.session_name,
+               a.supervisor1_name, a.supervisor2_name, a.supervisor3_name,
+               a.proctor_name, a.notes
+        FROM cbt_supervisor_assignments a
+        JOIN cbt_exams e ON a.exam_id = e.id
+        WHERE LOWER(COALESCE(e.status, '')) = 'active'
+          AND ({where_assign})
+        ORDER BY a.exam_date ASC, a.session_name ASC, a.room_name ASC
     """, tuple(col_params))
     raw_assignments = [dict(r) for r in cursor.fetchall()]
 
-    # Jadwal pengawas cadangan
+    # Jadwal pengawas cadangan khusus paket ujian yang berstatus AKTIF
     back_checks = []
     back_params = []
     for n in matched_names:
         back_checks.append("""
-            (teacher_name IS NOT NULL AND TRIM(teacher_name) != '' AND (
-                LOWER(TRIM(teacher_name)) = LOWER(TRIM(%s))
-                OR LOWER(TRIM(%s)) LIKE CONCAT('%%', LOWER(TRIM(teacher_name)), '%%')
-                OR LOWER(TRIM(teacher_name)) LIKE CONCAT('%%', LOWER(TRIM(%s)), '%%')
+            (b.teacher_name IS NOT NULL AND TRIM(b.teacher_name) != '' AND (
+                LOWER(TRIM(b.teacher_name)) = LOWER(TRIM(%s))
+                OR LOWER(TRIM(%s)) LIKE CONCAT('%%', LOWER(TRIM(b.teacher_name)), '%%')
+                OR LOWER(TRIM(b.teacher_name)) LIKE CONCAT('%%', LOWER(TRIM(%s)), '%%')
             ))
         """)
         back_params.extend([n, n, n])
     where_back = " OR ".join(back_checks) if back_checks else "1=0"
     cursor.execute(f"""
-        SELECT id, exam_date, session_name, teacher_name, order_num, notes
-        FROM cbt_backup_supervisors
-        WHERE {where_back}
-        ORDER BY exam_date ASC, session_name ASC, order_num ASC
+        SELECT b.id, b.exam_id, e.title AS exam_title, b.exam_date, b.session_name, b.teacher_name, b.order_num, b.notes
+        FROM cbt_backup_supervisors b
+        JOIN cbt_exams e ON b.exam_id = e.id
+        WHERE LOWER(COALESCE(e.status, '')) = 'active'
+          AND ({where_back})
+        ORDER BY b.exam_date ASC, b.session_name ASC, b.order_num ASC
     """, tuple(back_params))
     raw_backups = [dict(r) for r in cursor.fetchall()]
 
@@ -1956,14 +3662,16 @@ def get_room_proctoring_data(
 
     matched_names = get_teacher_matched_names(current_user, cursor)
 
-    # 1. Ambil daftar tugas yang dimiliki user (atau seluruh penugasan jika admin)
+    # 1. Ambil daftar tugas yang dimiliki user pada paket ujian AKTIF (atau seluruh penugasan aktif jika admin)
     if is_admin:
         cursor.execute("""
-            SELECT id, exam_date, room_name, session_name,
-                   supervisor1_name, supervisor2_name, supervisor3_name,
-                   proctor_name, notes
-            FROM cbt_supervisor_assignments
-            ORDER BY exam_date ASC, session_name ASC, room_name ASC
+            SELECT a.id, a.exam_id, e.title AS exam_title, a.exam_date, a.room_name, a.session_name,
+                   a.supervisor1_name, a.supervisor2_name, a.supervisor3_name,
+                   a.proctor_name, a.notes
+            FROM cbt_supervisor_assignments a
+            JOIN cbt_exams e ON a.exam_id = e.id
+            WHERE LOWER(COALESCE(e.status, '')) = 'active'
+            ORDER BY a.exam_date ASC, a.session_name ASC, a.room_name ASC
         """)
     else:
         col_checks = []
@@ -1971,21 +3679,23 @@ def get_room_proctoring_data(
         for n in matched_names:
             for col in ["supervisor1_name", "supervisor2_name", "supervisor3_name", "proctor_name"]:
                 col_checks.append(f"""
-                    ({col} IS NOT NULL AND TRIM({col}) != '' AND (
-                        LOWER(TRIM({col})) = LOWER(TRIM(%s))
-                        OR LOWER(TRIM(%s)) LIKE CONCAT('%%', LOWER(TRIM({col})), '%%')
-                        OR LOWER(TRIM({col})) LIKE CONCAT('%%', LOWER(TRIM(%s)), '%%')
+                    (a.{col} IS NOT NULL AND TRIM(a.{col}) != '' AND (
+                        LOWER(TRIM(a.{col})) = LOWER(TRIM(%s))
+                        OR LOWER(TRIM(%s)) LIKE CONCAT('%%', LOWER(TRIM(a.{col})), '%%')
+                        OR LOWER(TRIM(a.{col})) LIKE CONCAT('%%', LOWER(TRIM(%s)), '%%')
                     ))
                 """)
                 col_params.extend([n, n, n])
         where_assign = " OR ".join(col_checks) if col_checks else "1=0"
         cursor.execute(f"""
-            SELECT id, exam_date, room_name, session_name,
-                   supervisor1_name, supervisor2_name, supervisor3_name,
-                   proctor_name, notes
-            FROM cbt_supervisor_assignments
-            WHERE {where_assign}
-            ORDER BY exam_date ASC, session_name ASC, room_name ASC
+            SELECT a.id, a.exam_id, e.title AS exam_title, a.exam_date, a.room_name, a.session_name,
+                   a.supervisor1_name, a.supervisor2_name, a.supervisor3_name,
+                   a.proctor_name, a.notes
+            FROM cbt_supervisor_assignments a
+            JOIN cbt_exams e ON a.exam_id = e.id
+            WHERE LOWER(COALESCE(e.status, '')) = 'active'
+              AND ({where_assign})
+            ORDER BY a.exam_date ASC, a.session_name ASC, a.room_name ASC
         """, tuple(col_params))
 
     available_duties = [dict(r) for r in cursor.fetchall()]
@@ -2003,12 +3713,35 @@ def get_room_proctoring_data(
 
     if is_admin:
         # LOGIKA ADMIN: Admin memiliki kewenangan penuh memilih tanggal, ruangan, dan sesi manapun dari paket ujian
-        # 1. Tentukan tanggal ujian
+        # 1. Tentukan tanggal ujian (hanya dari tanggal yang benar-benar ada di jadwal, jangan sisipkan hari ini bila tidak ada di jadwal)
         cur_exam_date = exam_date
         if not cur_exam_date:
             today_str = datetime.now().strftime("%Y-%m-%d")
             match_today = next((d["exam_date"] for d in available_duties if d["exam_date"] == today_str), None)
-            cur_exam_date = match_today or (available_duties[0]["exam_date"] if available_duties else today_str)
+            if match_today:
+                cur_exam_date = match_today
+            elif available_duties:
+                cur_exam_date = available_duties[0]["exam_date"]
+            else:
+                cursor.execute("""
+                    SELECT DISTINCT exam_date FROM (
+                        SELECT s.exam_date
+                        FROM cbt_exam_subjects s
+                        JOIN cbt_exams e ON s.exam_id = e.id
+                        WHERE LOWER(COALESCE(e.status, 'draft')) IN ('active', 'draft')
+                          AND s.exam_date IS NOT NULL AND s.exam_date != ''
+                        UNION
+                        SELECT a.exam_date
+                        FROM cbt_supervisor_assignments a
+                        JOIN cbt_exams e ON a.exam_id = e.id
+                        WHERE LOWER(COALESCE(e.status, 'draft')) IN ('active', 'draft')
+                          AND a.exam_date IS NOT NULL AND a.exam_date != ''
+                    ) t
+                    ORDER BY exam_date ASC
+                    LIMIT 1
+                """)
+                first_d = cursor.fetchone()
+                cur_exam_date = first_d["exam_date"] if first_d else ""
 
         # 2. Tentukan ruangan ujian
         cur_room = room_name
@@ -2032,13 +3765,15 @@ def get_room_proctoring_data(
                 s_row = cursor.fetchone()
                 cur_session = s_row["session_name"] if s_row else "Sesi 1"
 
-        # Cari penugasan pengawas untuk kombinasi spesifik yang dipilih admin
+        # Cari penugasan pengawas untuk kombinasi spesifik yang dipilih admin (pada paket ujian aktif)
         cursor.execute("""
-            SELECT id, exam_date, room_name, session_name,
-                   supervisor1_name, supervisor2_name, supervisor3_name,
-                   proctor_name, notes
-            FROM cbt_supervisor_assignments
-            WHERE exam_date = %s AND session_name = %s AND room_name = %s
+            SELECT a.id, a.exam_id, e.title AS exam_title, a.exam_date, a.room_name, a.session_name,
+                   a.supervisor1_name, a.supervisor2_name, a.supervisor3_name,
+                   a.proctor_name, a.notes
+            FROM cbt_supervisor_assignments a
+            JOIN cbt_exams e ON a.exam_id = e.id
+            WHERE LOWER(COALESCE(e.status, '')) = 'active'
+              AND a.exam_date = %s AND a.session_name = %s AND a.room_name = %s
             LIMIT 1
         """, (cur_exam_date, cur_session, cur_room))
         row_ass = cursor.fetchone()
@@ -2078,9 +3813,13 @@ def get_room_proctoring_data(
         cur_room = active_assignment["room_name"]
 
     # 2. Detail Ruangan & Sesi
-    cursor.execute("SELECT id, name, capacity, location FROM cbt_rooms WHERE name = %s LIMIT 1", (cur_room,))
-    room_detail = cursor.fetchone()
-    room_info = dict(room_detail) if room_detail else {"name": cur_room, "capacity": 36, "location": "Gedung Sekolah"}
+    is_all_rooms = (str(cur_room or "").strip().lower() == "all")
+    if is_all_rooms:
+        room_info = {"name": "Semua Ruangan", "capacity": 0, "location": "Seluruh Ruangan Ujian"}
+    else:
+        cursor.execute("SELECT id, name, capacity, location FROM cbt_rooms WHERE name = %s LIMIT 1", (cur_room,))
+        room_detail = cursor.fetchone()
+        room_info = dict(room_detail) if room_detail else {"name": cur_room, "capacity": 36, "location": "Gedung Sekolah"}
 
     cursor.execute("SELECT id, session_name, start_time, end_time FROM cbt_sessions WHERE session_name = %s LIMIT 1", (cur_session,))
     session_detail = cursor.fetchone()
@@ -2088,16 +3827,20 @@ def get_room_proctoring_data(
     session_time = f"{session_info.get('start_time', '')} - {session_info.get('end_time', '')}".strip(" -")
 
     # 3. Ambil Rombel / Kelas yang dialokasikan di Ruangan ini pada Sesi ini
-    cursor.execute("""
-        SELECT DISTINCT class_name 
-        FROM cbt_student_allocations 
-        WHERE room_name = %s 
-          AND (session_name = %s OR session_name = 'Semua Sesi' OR session_name IS NULL OR session_name = '')
-    """, (cur_room, cur_session))
-    alloc_classes = [r["class_name"] for r in cursor.fetchall() if r.get("class_name")]
-    if not alloc_classes:
-        cursor.execute("SELECT DISTINCT class_name FROM cbt_student_allocations WHERE room_name = %s", (cur_room,))
+    if is_all_rooms:
+        cursor.execute("SELECT DISTINCT class_name FROM cbt_student_allocations")
         alloc_classes = [r["class_name"] for r in cursor.fetchall() if r.get("class_name")]
+    else:
+        cursor.execute("""
+            SELECT DISTINCT class_name 
+            FROM cbt_student_allocations 
+            WHERE room_name = %s 
+              AND (session_name = %s OR session_name = 'Semua Sesi' OR session_name IS NULL OR session_name = '')
+        """, (cur_room, cur_session))
+        alloc_classes = [r["class_name"] for r in cursor.fetchall() if r.get("class_name")]
+        if not alloc_classes:
+            cursor.execute("SELECT DISTINCT class_name FROM cbt_student_allocations WHERE room_name = %s", (cur_room,))
+            alloc_classes = [r["class_name"] for r in cursor.fetchall() if r.get("class_name")]
 
     # Ambil mata pelajaran pada tanggal ini dari paket ujian yang ada
     cursor.execute("""
@@ -2183,82 +3926,274 @@ def get_room_proctoring_data(
     sub_ids = [s["id"] for s in subjects if s.get("id")]
     sub_ids_param = sub_ids if sub_ids else [-1]
 
-    # 4. Ambil Siswa yang Teralokasi di Ruangan & Sesi ini beserta Mapel & Sesi Pengerjaannya
-    cursor.execute("""
-        SELECT 
-            a.id as allocation_id,
-            a.student_id,
-            a.student_name,
-            a.class_name,
-            a.nisn,
-            a.room_name,
-            a.session_name,
-            a.seat_number,
-            att.status as attendance_status,
-            att.notes as attendance_notes,
-            att.updated_at as attendance_updated_at,
-            es.id as session_id,
-            es.exam_id,
-            es.subject_id,
-            es.subject_name,
-            es.status as exam_status,
-            es.lock_reason,
-            es.lock_count,
-            es.unlock_code,
-            es.total_answered,
-            es.score,
-            es.device_id,
-            es.device_info,
-            es.browser_info,
-            es.connection_quality,
-            es.ping_ms,
-            es.last_heartbeat,
-            es.ip_address,
-            es.start_time as exam_start_time,
-            es.submitted_at
-        FROM cbt_student_allocations a
-        LEFT JOIN cbt_room_attendance att 
-            ON att.exam_date = %s 
-           AND att.session_name = %s 
-           AND att.room_name = %s 
-           AND att.student_id = a.student_id
-        LEFT JOIN LATERAL (
-            SELECT s.id, s.exam_id, s.subject_id, s.status, s.lock_reason, s.lock_count, s.unlock_code, 
-                   s.total_answered, s.score, s.device_id, s.device_info, s.browser_info, s.connection_quality, 
-                   s.ping_ms, s.last_heartbeat, s.ip_address, s.start_time, s.submitted_at,
-                   sub.subject_name
-            FROM cbt_exam_sessions s
-            LEFT JOIN cbt_exam_subjects sub ON s.subject_id = sub.id
-            WHERE s.student_id = a.student_id
+    # 4. Ambil Siswa yang Teralokasi di Ruangan & Sesi ini beserta Mapel, Status Login & Sesi Pengerjaannya
+    if is_all_rooms:
+        cursor.execute("""
+            SELECT DISTINCT ON (a.student_id)
+                a.id as allocation_id,
+                a.student_id,
+                a.student_name,
+                a.class_name,
+                a.nisn,
+                a.room_name,
+                a.session_name,
+                a.seat_number,
+                st.last_login_at,
+                st.last_seen_at,
+                st.last_ip,
+                st.last_device_info,
+                st.last_browser_info,
+                att.status as attendance_status,
+                att.notes as attendance_notes,
+                att.updated_at as attendance_updated_at,
+                es.id as session_id,
+                es.exam_id,
+                es.subject_id,
+                es.subject_name,
+                es.status as exam_status,
+                es.lock_reason,
+                es.lock_count,
+                es.unlock_code,
+                es.total_answered,
+                es.score,
+                es.device_id,
+                es.device_info,
+                es.browser_info,
+                es.connection_quality,
+                es.ping_ms,
+                es.last_heartbeat,
+                es.ip_address,
+                es.start_time as exam_start_time,
+                es.submitted_at
+            FROM cbt_student_allocations a
+            LEFT JOIN cbt_synced_students st ON st.id = a.student_id
+            LEFT JOIN cbt_room_attendance att
+                ON att.exam_date = %s
+               AND att.session_name = %s
+               AND att.room_name = a.room_name
+               AND att.student_id = a.student_id
+            LEFT JOIN LATERAL (
+                SELECT s.id, s.exam_id, s.subject_id, s.status, s.lock_reason, s.lock_count, s.unlock_code,
+                       s.total_answered, s.score, s.device_id, s.device_info, s.browser_info, s.connection_quality,
+                       s.ping_ms, s.last_heartbeat, s.ip_address, s.start_time, s.submitted_at,
+                       sub.subject_name
+                FROM cbt_exam_sessions s
+                LEFT JOIN cbt_exam_subjects sub ON s.subject_id = sub.id
+                WHERE s.student_id = a.student_id
+                  AND (
+                      (s.subject_id = ANY(%s))
+                      OR (s.status IN ('in_progress', 'locked') AND sub.exam_date = %s)
+                  )
+                ORDER BY
+                    CASE WHEN s.subject_id = ANY(%s) THEN 0 ELSE 1 END,
+                    CASE WHEN s.status = 'in_progress' THEN 0 WHEN s.status = 'locked' THEN 1 ELSE 2 END,
+                    s.id DESC
+                LIMIT 1
+            ) es ON true
+            ORDER BY a.student_id, CASE WHEN a.session_name = %s THEN 0 ELSE 1 END, a.id ASC
+        """, (
+            cur_exam_date, cur_session,
+            sub_ids_param, cur_exam_date, sub_ids_param,
+            cur_session
+        ))
+    else:
+        cursor.execute("""
+            SELECT 
+                a.id as allocation_id,
+                a.student_id,
+                a.student_name,
+                a.class_name,
+                a.nisn,
+                a.room_name,
+                a.session_name,
+                a.seat_number,
+                st.last_login_at,
+                st.last_seen_at,
+                st.last_ip,
+                st.last_device_info,
+                st.last_browser_info,
+                att.status as attendance_status,
+                att.notes as attendance_notes,
+                att.updated_at as attendance_updated_at,
+                es.id as session_id,
+                es.exam_id,
+                es.subject_id,
+                es.subject_name,
+                es.status as exam_status,
+                es.lock_reason,
+                es.lock_count,
+                es.unlock_code,
+                es.total_answered,
+                es.score,
+                es.device_id,
+                es.device_info,
+                es.browser_info,
+                es.connection_quality,
+                es.ping_ms,
+                es.last_heartbeat,
+                es.ip_address,
+                es.start_time as exam_start_time,
+                es.submitted_at
+            FROM cbt_student_allocations a
+            LEFT JOIN cbt_synced_students st ON st.id = a.student_id
+            LEFT JOIN cbt_room_attendance att 
+                ON att.exam_date = %s 
+               AND att.session_name = %s 
+               AND att.room_name = %s 
+               AND att.student_id = a.student_id
+            LEFT JOIN LATERAL (
+                SELECT s.id, s.exam_id, s.subject_id, s.status, s.lock_reason, s.lock_count, s.unlock_code, 
+                       s.total_answered, s.score, s.device_id, s.device_info, s.browser_info, s.connection_quality, 
+                       s.ping_ms, s.last_heartbeat, s.ip_address, s.start_time, s.submitted_at,
+                       sub.subject_name
+                FROM cbt_exam_sessions s
+                LEFT JOIN cbt_exam_subjects sub ON s.subject_id = sub.id
+                WHERE s.student_id = a.student_id
+                  AND (
+                      (s.subject_id = ANY(%s))
+                      OR (s.status IN ('in_progress', 'locked') AND sub.exam_date = %s)
+                  )
+                ORDER BY 
+                    CASE WHEN s.subject_id = ANY(%s) THEN 0 ELSE 1 END,
+                    CASE WHEN s.status = 'in_progress' THEN 0 WHEN s.status = 'locked' THEN 1 ELSE 2 END,
+                    s.id DESC
+                LIMIT 1
+            ) es ON true
+            WHERE a.room_name = %s 
               AND (
-                  (s.subject_id = ANY(%s))
-                  OR (s.status IN ('in_progress', 'locked') AND sub.exam_date = %s)
+                  a.session_name = %s 
+                  OR a.session_name = 'Semua Sesi'
+                  OR a.session_name IS NULL 
+                  OR a.session_name = ''
+                  OR NOT EXISTS (
+                      SELECT 1 FROM cbt_student_allocations a2 
+                      WHERE a2.room_name = a.room_name AND a2.session_name = %s
+                  )
               )
-            ORDER BY 
-                CASE WHEN s.subject_id = ANY(%s) THEN 0 ELSE 1 END,
-                CASE WHEN s.status = 'in_progress' THEN 0 WHEN s.status = 'locked' THEN 1 ELSE 2 END,
-                s.id DESC
-            LIMIT 1
-        ) es ON true
-        WHERE a.room_name = %s 
-          AND (
-              a.session_name = %s 
-              OR a.session_name = 'Semua Sesi'
-              OR a.session_name IS NULL 
-              OR a.session_name = ''
-              OR NOT EXISTS (
-                  SELECT 1 FROM cbt_student_allocations a2 
-                  WHERE a2.room_name = a.room_name AND a2.session_name = %s
-              )
-          )
-        ORDER BY a.seat_number ASC, a.class_name ASC, a.student_name ASC
-    """, (
-        cur_exam_date, cur_session, cur_room,
-        sub_ids_param, cur_exam_date, sub_ids_param,
-        cur_room, cur_session, cur_session
-    ))
+            ORDER BY a.seat_number ASC, a.class_name ASC, a.student_name ASC
+        """, (
+            cur_exam_date, cur_session, cur_room,
+            sub_ids_param, cur_exam_date, sub_ids_param,
+            cur_room, cur_session, cur_session
+        ))
     
-    raw_students = cursor.fetchall()
+    raw_students = [dict(r) for r in cursor.fetchall()]
+
+    # Fallback khusus mode 'Semua Ruangan' (room_name=all):
+    # sertakan juga siswa kelas sasaran yang belum dialokasikan ke ruangan mana pun.
+    # Untuk ruangan spesifik (G1, G2, dst.), tampilkan MURNI sesuai pembagian ruangan di cbt_student_allocations.
+    using_fallback_students = False
+    cursor.execute("SELECT COUNT(*) FROM cbt_student_allocations")
+    total_alloc_rows = cursor.fetchone()[0]
+
+    if is_all_rooms:
+        target_class_set = set()
+        allow_all_classes = False
+        for sub in subjects:
+            try:
+                tc = json.loads(sub.get("target_classes") or "[]")
+            except Exception:
+                tc = []
+            if not tc or any(str(c).strip().lower() == "all" for c in tc):
+                allow_all_classes = True
+            else:
+                for c in tc:
+                    if c:
+                        target_class_set.add(str(c).strip())
+        if not subjects:
+            allow_all_classes = True
+
+        existing_sids = {r.get("student_id") for r in raw_students if r.get("student_id") is not None}
+        fb_query = """
+            SELECT
+                -st.id as allocation_id,
+                st.id as student_id,
+                st.name as student_name,
+                st.class_name,
+                st.nisn,
+                %s as room_name,
+                %s as session_name,
+                0 as seat_number,
+                st.last_login_at,
+                st.last_seen_at,
+                st.last_ip,
+                st.last_device_info,
+                st.last_browser_info,
+                att.status as attendance_status,
+                att.notes as attendance_notes,
+                att.updated_at as attendance_updated_at,
+                es.id as session_id,
+                es.exam_id,
+                es.subject_id,
+                es.subject_name,
+                es.status as exam_status,
+                es.lock_reason,
+                es.lock_count,
+                es.unlock_code,
+                es.total_answered,
+                es.score,
+                es.device_id,
+                es.device_info,
+                es.browser_info,
+                es.connection_quality,
+                es.ping_ms,
+                es.last_heartbeat,
+                es.ip_address,
+                es.start_time as exam_start_time,
+                es.submitted_at
+            FROM cbt_synced_students st
+            LEFT JOIN cbt_room_attendance att
+                ON att.exam_date = %s
+               AND att.session_name = %s
+               AND att.room_name = %s
+               AND att.student_id = st.id
+            LEFT JOIN LATERAL (
+                SELECT s.id, s.exam_id, s.subject_id, s.status, s.lock_reason, s.lock_count, s.unlock_code,
+                       s.total_answered, s.score, s.device_id, s.device_info, s.browser_info, s.connection_quality,
+                       s.ping_ms, s.last_heartbeat, s.ip_address, s.start_time, s.submitted_at,
+                       sub.subject_name
+                FROM cbt_exam_sessions s
+                LEFT JOIN cbt_exam_subjects sub ON s.subject_id = sub.id
+                WHERE s.student_id = st.id
+                  AND (
+                      (s.subject_id = ANY(%s))
+                      OR (s.status IN ('in_progress', 'locked') AND sub.exam_date = %s)
+                  )
+                ORDER BY
+                    CASE WHEN s.subject_id = ANY(%s) THEN 0 ELSE 1 END,
+                    CASE WHEN s.status = 'in_progress' THEN 0 WHEN s.status = 'locked' THEN 1 ELSE 2 END,
+                    s.id DESC
+                LIMIT 1
+            ) es ON true
+        """
+        fb_room_label = "Belum Dialokasi" if is_all_rooms else cur_room
+        fb_params = [
+            fb_room_label, cur_session,
+            cur_exam_date, cur_session, fb_room_label,
+            sub_ids_param, cur_exam_date, sub_ids_param,
+        ]
+        if not allow_all_classes and target_class_set:
+            fb_query += " WHERE st.class_name = ANY(%s)"
+            fb_params.append(list(target_class_set))
+        fb_query += " ORDER BY st.class_name ASC, st.name ASC"
+        cursor.execute(fb_query, tuple(fb_params))
+        fb_rows = [dict(r) for r in cursor.fetchall()]
+
+        next_seat = len(raw_students) + 1
+        added_any = False
+        for fr in fb_rows:
+            if fr["student_id"] not in existing_sids:
+                fr["seat_number"] = next_seat
+                next_seat += 1
+                raw_students.append(fr)
+                existing_sids.add(fr["student_id"])
+                added_any = True
+        if added_any and total_alloc_rows == 0:
+            using_fallback_students = True
+
+    if is_all_rooms:
+        raw_students.sort(key=lambda x: (x.get("room_name") or "", x.get("class_name") or "", x.get("student_name") or ""))
+
     students = []
     
     total_present = 0
@@ -2266,8 +4201,11 @@ def get_room_proctoring_data(
     in_progress_count = 0
     locked_count = 0
     submitted_count = 0
+    logged_in_count = 0
+    not_logged_in_count = 0
     not_started_count = 0
     suspicious_count = 0
+    now_dt = datetime.now()
 
     for r in raw_students:
         s = dict(r)
@@ -2302,8 +4240,36 @@ def get_room_proctoring_data(
         s["subject_id"] = st_sub_id
         s["subject_name"] = st_sub_name
 
-        # Live exam status
-        ex_status = s.get("exam_status") or "not_started"
+        # Cek status login siswa dari cbt_synced_students (last_login_at / last_seen_at)
+        raw_last_login = s.get("last_login_at")
+        raw_last_seen = s.get("last_seen_at")
+        latest_presence = raw_last_seen or raw_last_login
+        has_recent_login = False
+        if latest_presence:
+            try:
+                if isinstance(latest_presence, str):
+                    latest_dt = datetime.fromisoformat(latest_presence.replace("Z", "+00:00")).replace(tzinfo=None)
+                else:
+                    latest_dt = latest_presence.replace(tzinfo=None) if getattr(latest_presence, "tzinfo", None) else latest_presence
+                diff_hours = abs((now_dt - latest_dt).total_seconds()) / 3600.0
+                if diff_hours <= 12.0 or latest_dt.date() == now_dt.date():
+                    has_recent_login = True
+            except Exception:
+                has_recent_login = True
+
+        s["last_login_at"] = raw_last_login.isoformat() if hasattr(raw_last_login, "isoformat") else raw_last_login
+        s["last_seen_at"] = raw_last_seen.isoformat() if hasattr(raw_last_seen, "isoformat") else raw_last_seen
+
+        # Live exam status yang granular:
+        # submitted | locked | in_progress | logged_in (sudah login, belum mengerjakan) | not_logged_in (belum login)
+        raw_ex_status = s.get("exam_status")
+        if raw_ex_status in ("in_progress", "locked", "submitted"):
+            ex_status = raw_ex_status
+        elif has_recent_login:
+            ex_status = "logged_in"
+        else:
+            ex_status = "not_logged_in"
+
         s["exam_status"] = ex_status
         s["lock_reason"] = s.get("lock_reason") or ""
         lock_cnt = s.get("lock_count") or 0
@@ -2317,11 +4283,11 @@ def get_room_proctoring_data(
         if is_suspicious:
             suspicious_count += 1
 
-        # Perangkat & Browser yang digunakan (Hanya jika siswa sudah mulai ujian / memiliki sesi aktif)
-        if s.get("session_id") and ex_status != "not_started":
-            s["device_info"] = s.get("device_info") or (s.get("device_id") and "Laptop/PC (Windows)") or None
-            s["browser_info"] = s.get("browser_info") or None
-            s["ip_address"] = s.get("ip_address") or None
+        # Perangkat & Browser yang digunakan
+        if s.get("session_id") and ex_status in ("in_progress", "locked", "submitted"):
+            s["device_info"] = s.get("device_info") or s.get("last_device_info") or (s.get("device_id") and "Laptop/PC (Windows)") or None
+            s["browser_info"] = s.get("browser_info") or s.get("last_browser_info") or None
+            s["ip_address"] = s.get("ip_address") or s.get("last_ip") or None
 
             # Kualitas Koneksi & Ping
             ping_val = s.get("ping_ms") if s.get("ping_ms") is not None else 25
@@ -2332,7 +4298,7 @@ def get_room_proctoring_data(
             is_offline = False
             if ex_status == "in_progress" and last_hb:
                 try:
-                    diff = (datetime.now() - last_hb).total_seconds()
+                    diff = (now_dt - last_hb).total_seconds()
                     if diff > 45:
                         is_offline = True
                 except Exception:
@@ -2342,6 +4308,13 @@ def get_room_proctoring_data(
                 s["connection_quality"] = "offline"
             else:
                 s["connection_quality"] = s.get("connection_quality") or ("stabil" if ping_val < 60 else "sedang" if ping_val < 180 else "lemah")
+        elif ex_status == "logged_in":
+            # Sudah login ke portal CBT tapi belum mulai mengerjakan
+            s["device_info"] = s.get("last_device_info") or "Perangkat CBT"
+            s["browser_info"] = s.get("last_browser_info") or None
+            s["ip_address"] = s.get("last_ip") or None
+            s["ping_ms"] = None
+            s["connection_quality"] = "standby"
         else:
             s["device_info"] = None
             s["browser_info"] = None
@@ -2372,7 +4345,11 @@ def get_room_proctoring_data(
             locked_count += 1
         elif ex_status == "submitted":
             submitted_count += 1
+        elif ex_status == "logged_in":
+            logged_in_count += 1
+            not_started_count += 1
         else:
+            not_logged_in_count += 1
             not_started_count += 1
 
         students.append(s)
@@ -2473,14 +4450,17 @@ def get_room_proctoring_data(
 
     cursor.execute("""
         SELECT DISTINCT exam_date FROM (
-            SELECT s.exam_date 
+            SELECT s.exam_date
             FROM cbt_exam_subjects s
             JOIN cbt_exams e ON s.exam_id = e.id
-            WHERE e.status = 'active' AND s.exam_date IS NOT NULL AND s.exam_date != ''
+            WHERE LOWER(COALESCE(e.status, 'draft')) IN ('active', 'draft')
+              AND s.exam_date IS NOT NULL AND s.exam_date != ''
             UNION
-            SELECT exam_date FROM cbt_supervisor_assignments WHERE exam_date IS NOT NULL AND exam_date != ''
-            UNION
-            SELECT exam_date FROM cbt_sas_schedules WHERE exam_date IS NOT NULL AND exam_date != ''
+            SELECT a.exam_date
+            FROM cbt_supervisor_assignments a
+            JOIN cbt_exams e ON a.exam_id = e.id
+            WHERE LOWER(COALESCE(e.status, 'draft')) IN ('active', 'draft')
+              AND a.exam_date IS NOT NULL AND a.exam_date != ''
         ) t
         ORDER BY exam_date ASC
     """)
@@ -2510,6 +4490,7 @@ def get_room_proctoring_data(
     return {
         "success": True,
         "is_exam_completed": is_exam_completed,
+        "using_fallback_students": using_fallback_students,
         "duty": duty_info,
         "active_token": active_token_info,
         "available_duties": available_duties,
@@ -2527,6 +4508,8 @@ def get_room_proctoring_data(
             "in_progress": in_progress_count,
             "locked": locked_count,
             "submitted": submitted_count,
+            "logged_in": logged_in_count,
+            "not_logged_in": not_logged_in_count,
             "not_started": not_started_count,
             "suspicious_count": suspicious_count
         }

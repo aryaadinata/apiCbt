@@ -14,7 +14,7 @@ from fastapi import APIRouter, HTTPException, Depends, UploadFile, File
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from database import get_db, get_system_settings, CBT_DB_CONFIG
+from database import get_db, get_system_settings, invalidate_system_settings_cache, CBT_DB_CONFIG
 from auth import get_current_user
 
 router = APIRouter(prefix="/api/cbt/settings", tags=["System Settings"])
@@ -36,6 +36,7 @@ UPDATABLE_FIELDS = {
     "semester",
     "default_duration_minutes",
     "allow_dual_login",
+    "strict_exam_card_login",
     "show_score_after_submit",
     "anticheat_enabled",
     "anticheat_fullscreen",
@@ -46,8 +47,12 @@ UPDATABLE_FIELDS = {
     "anticheat_block_copy_paste",
     "anticheat_single_device",
     "anticheat_auto_lock",
+    "anticheat_strict_browser",
+    "anticheat_require_mobile_app",
     "anticheat_max_violations",
     "anticheat_time_away_seconds",
+    "anticheat_strict_browser",
+    "anticheat_require_mobile_app",
     "siak_api_url",
     "siak_pg_host",
     "siak_pg_port",
@@ -64,6 +69,7 @@ UPDATABLE_FIELDS = {
 INT_BOOL_FIELDS = {
     "maintenance_mode",
     "allow_dual_login",
+    "strict_exam_card_login",
     "show_score_after_submit",
     "anticheat_enabled",
     "anticheat_fullscreen",
@@ -74,6 +80,8 @@ INT_BOOL_FIELDS = {
     "anticheat_block_copy_paste",
     "anticheat_single_device",
     "anticheat_auto_lock",
+    "anticheat_strict_browser",
+    "anticheat_require_mobile_app",
     "sync_preserve_exam_passwords",
     "sync_include_students",
     "sync_include_teachers",
@@ -215,6 +223,7 @@ def update_settings(payload: dict, current_user: dict = Depends(get_current_user
         values = list(updates.values())
         cur.execute(f"UPDATE cbt_system_settings SET {', '.join(set_clauses)} WHERE id = 1", tuple(values))
         conn.commit()
+        invalidate_system_settings_cache()
     except Exception as e:
         conn.rollback()
         raise HTTPException(status_code=500, detail=f"Gagal menyimpan pengaturan sistem: {str(e)}")
@@ -310,8 +319,9 @@ async def test_siak_connection(req: Optional[TestSiakRequest] = None, current_us
 
 
 @router.get("/backup/status")
-def get_backup_status():
-    """Mengembalikan informasi status database PostgreSQL CBT (db_cbt) dan folder uploads."""
+def get_backup_status(current_user: dict = Depends(get_current_user)):
+    """Mengembalikan informasi status database PostgreSQL CBT (db_cbt) dan folder uploads (khusus Admin)."""
+    _require_admin(current_user)
     db_size_str = "0 KB"
     tables_count = 0
     pg_version = "PostgreSQL"
@@ -456,7 +466,10 @@ async def restore_backup(file: UploadFile = File(...), current_user: dict = Depe
                     elif norm.startswith("uploads/"):
                         rel = norm[len("uploads/"):]
                         if rel:
-                            target = os.path.join(UPLOAD_DIR, rel)
+                            upload_base = os.path.realpath(UPLOAD_DIR)
+                            target = os.path.realpath(os.path.join(upload_base, rel))
+                            if os.path.commonpath([upload_base, target]) != upload_base:
+                                continue
                             os.makedirs(os.path.dirname(target), exist_ok=True)
                             with zf.open(member) as src, open(target, "wb") as dst:
                                 shutil.copyfileobj(src, dst)

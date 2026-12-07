@@ -1,8 +1,16 @@
 import os
 import re
+import threading
+import time
 import psycopg2
 from psycopg2 import pool
 from psycopg2.extras import DictCursor
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+except Exception:
+    pass
 
 # Konfigurasi Database CBT (PostgreSQL terpisah 100% dari db_sekolah SIAK)
 CBT_DB_CONFIG = {
@@ -13,7 +21,25 @@ CBT_DB_CONFIG = {
     "dbname": os.environ.get("CBT_DB_NAME", "db_cbt"),
 }
 
+_CBT_POOL_MIN = max(2, int(os.environ.get("CBT_DB_POOL_MIN", "4")))
+_CBT_POOL_MAX = max(_CBT_POOL_MIN + 4, int(os.environ.get("CBT_DB_POOL_MAX", "60")))
+_pool_init_lock = threading.Lock()
+_pool_sem = threading.BoundedSemaphore(_CBT_POOL_MAX)
 _connection_pool: pool.ThreadedConnectionPool | None = None
+
+# Cache RAM untuk cbt_system_settings (TTL 15 detik, langsung di-invalidate saat admin menyimpan pengaturan)
+_settings_cache_lock = threading.Lock()
+_settings_cache_data: dict | None = None
+_settings_cache_ts: float = 0.0
+_SETTINGS_CACHE_TTL = 15.0
+
+
+def invalidate_system_settings_cache():
+    """Hapus cache pengaturan CBT di RAM agar perubahan admin langsung berlaku instan."""
+    global _settings_cache_data, _settings_cache_ts
+    with _settings_cache_lock:
+        _settings_cache_data = None
+        _settings_cache_ts = 0.0
 
 
 def _convert_qmark_to_pyformat(sql: str) -> str:
@@ -105,18 +131,25 @@ class PGConnectionWrapper:
     def close(self):
         if not self._closed:
             self._closed = True
+            discard = False
             try:
-                # Pastikan tidak ada transaksi menggantung sebelum dikembalikan ke pool
-                if self._conn.status != psycopg2.extensions.STATUS_READY:
+                if self._conn.closed != 0:
+                    discard = True
+                elif self._conn.status != psycopg2.extensions.STATUS_READY:
                     self._conn.rollback()
             except Exception:
-                pass
+                discard = True
             try:
-                self._pool.putconn(self._conn)
+                self._pool.putconn(self._conn, close=discard)
             except Exception:
                 try:
                     self._conn.close()
                 except Exception:
+                    pass
+            finally:
+                try:
+                    _pool_sem.release()
+                except ValueError:
                     pass
 
 
@@ -148,23 +181,42 @@ def ensure_database_exists():
 def _get_pool() -> pool.ThreadedConnectionPool:
     global _connection_pool
     if _connection_pool is None:
-        ensure_database_exists()
-        _connection_pool = pool.ThreadedConnectionPool(
-            minconn=2,
-            maxconn=50,
-            host=CBT_DB_CONFIG["host"],
-            port=CBT_DB_CONFIG["port"],
-            user=CBT_DB_CONFIG["user"],
-            password=CBT_DB_CONFIG["password"],
-            dbname=CBT_DB_CONFIG["dbname"],
-        )
+        with _pool_init_lock:
+            if _connection_pool is None:
+                ensure_database_exists()
+                _connection_pool = pool.ThreadedConnectionPool(
+                    minconn=_CBT_POOL_MIN,
+                    maxconn=_CBT_POOL_MAX,
+                    host=CBT_DB_CONFIG["host"],
+                    port=CBT_DB_CONFIG["port"],
+                    user=CBT_DB_CONFIG["user"],
+                    password=CBT_DB_CONFIG["password"],
+                    dbname=CBT_DB_CONFIG["dbname"],
+                )
     return _connection_pool
 
 
 def get_db() -> PGConnectionWrapper:
+    """
+    Mengambil koneksi PostgreSQL dari pool dengan blocking Semaphore (anti-PoolError 500
+    saat ratusan request ujian masuk bersamaan dalam 1 milidetik).
+    """
     p = _get_pool()
-    raw_conn = p.getconn()
-    return PGConnectionWrapper(raw_conn, p)
+    acquired = _pool_sem.acquire(timeout=15.0)
+    if not acquired:
+        raise pool.PoolError("Antrean koneksi database CBT penuh (>15 detik).")
+    try:
+        raw_conn = p.getconn()
+        if raw_conn.closed != 0:
+            p.putconn(raw_conn, close=True)
+            raw_conn = p.getconn()
+        return PGConnectionWrapper(raw_conn, p)
+    except Exception:
+        try:
+            _pool_sem.release()
+        except ValueError:
+            pass
+        raise
 
 
 def init_db():
@@ -413,6 +465,7 @@ def init_db():
         """
         CREATE TABLE IF NOT EXISTS cbt_supervisor_assignments (
             id SERIAL PRIMARY KEY,
+            exam_id INTEGER REFERENCES cbt_exams (id) ON DELETE CASCADE,
             exam_date TEXT NOT NULL,
             room_name TEXT NOT NULL,
             session_name TEXT NOT NULL,
@@ -421,31 +474,44 @@ def init_db():
             supervisor3_name TEXT,
             proctor_name TEXT,
             notes TEXT,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            UNIQUE (exam_date, room_name, session_name)
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
         """,
         """
         CREATE TABLE IF NOT EXISTS cbt_backup_supervisors (
             id SERIAL PRIMARY KEY,
+            exam_id INTEGER REFERENCES cbt_exams (id) ON DELETE CASCADE,
             exam_date TEXT NOT NULL,
             session_name TEXT NOT NULL,
             teacher_name TEXT NOT NULL,
             order_num INTEGER DEFAULT 1,
             notes TEXT,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            UNIQUE (exam_date, session_name, teacher_name)
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
         """,
         """
         CREATE TABLE IF NOT EXISTS cbt_selected_supervisors (
             id SERIAL PRIMARY KEY,
-            teacher_id INTEGER NOT NULL UNIQUE,
+            exam_id INTEGER REFERENCES cbt_exams (id) ON DELETE CASCADE,
+            teacher_id INTEGER NOT NULL,
             teacher_name TEXT NOT NULL,
             nip TEXT,
             email TEXT,
             is_active INTEGER DEFAULT 1,
             assigned_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS cbt_supervisor_exclusions (
+            id SERIAL PRIMARY KEY,
+            exam_id INTEGER NOT NULL REFERENCES cbt_exams (id) ON DELETE CASCADE,
+            teacher_name TEXT NOT NULL,
+            rule_type TEXT NOT NULL DEFAULT 'date',
+            exam_date TEXT,
+            day_of_week TEXT,
+            session_name TEXT NOT NULL DEFAULT 'ALL',
+            reason TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
         """,
         """
@@ -480,6 +546,7 @@ def init_db():
             semester TEXT DEFAULT 'Genap',
             default_duration_minutes INTEGER DEFAULT 90,
             allow_dual_login INTEGER DEFAULT 1,
+            strict_exam_card_login INTEGER DEFAULT 1,
             show_score_after_submit INTEGER DEFAULT 1,
             anticheat_enabled INTEGER DEFAULT 1,
             anticheat_fullscreen INTEGER DEFAULT 1,
@@ -567,6 +634,12 @@ def init_db():
         "CREATE INDEX IF NOT EXISTS idx_notifications_is_read ON cbt_notifications (is_read)",
         "CREATE INDEX IF NOT EXISTS idx_room_att_lookup ON cbt_room_attendance (exam_date, session_name, room_name)",
         "CREATE INDEX IF NOT EXISTS idx_room_ba_lookup ON cbt_room_berita_acara (exam_date, session_name, room_name)",
+        "CREATE INDEX IF NOT EXISTS idx_synced_students_lower_nisn ON cbt_synced_students (LOWER(nisn))",
+        "CREATE INDEX IF NOT EXISTS idx_synced_students_lower_nis ON cbt_synced_students (LOWER(nis))",
+        "CREATE INDEX IF NOT EXISTS idx_synced_students_lower_nik ON cbt_synced_students (LOWER(nik))",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_student_exam_subj ON cbt_exam_sessions (student_id, exam_id, subject_id)",
+        "CREATE INDEX IF NOT EXISTS idx_exam_subjects_exam ON cbt_exam_subjects (exam_id)",
+        "CREATE INDEX IF NOT EXISTS idx_exams_status ON cbt_exams (status)",
         "ALTER TABLE cbt_question_banks ADD COLUMN IF NOT EXISTS origin TEXT DEFAULT 'self'",
         "ALTER TABLE cbt_exam_sessions ADD COLUMN IF NOT EXISTS unlock_code TEXT",
         "ALTER TABLE cbt_exam_sessions ADD COLUMN IF NOT EXISTS device_info TEXT",
@@ -579,6 +652,7 @@ def init_db():
         "ALTER TABLE cbt_exam_sessions DROP CONSTRAINT IF EXISTS cbt_exam_sessions_exam_id_student_id_key",
         "CREATE UNIQUE INDEX IF NOT EXISTS cbt_exam_sessions_exam_student_subject_idx ON cbt_exam_sessions (exam_id, student_id, COALESCE(subject_id, 0))",
         "ALTER TABLE cbt_system_settings ADD COLUMN IF NOT EXISTS anticheat_time_away_seconds INTEGER DEFAULT 5",
+        "ALTER TABLE cbt_system_settings ADD COLUMN IF NOT EXISTS strict_exam_card_login INTEGER DEFAULT 1",
         "ALTER TABLE cbt_questions ADD COLUMN IF NOT EXISTS lock_order INTEGER DEFAULT 0",
         "ALTER TABLE cbt_questions ADD COLUMN IF NOT EXISTS randomize_options_mode TEXT DEFAULT 'default'",
         "ALTER TABLE cbt_questions ADD COLUMN IF NOT EXISTS difficulty TEXT DEFAULT 'sedang'",
@@ -596,10 +670,47 @@ def init_db():
         "ALTER TABLE cbt_question_banks ADD COLUMN IF NOT EXISTS max_violations INTEGER DEFAULT 3",
         "ALTER TABLE cbt_exam_subjects ADD COLUMN IF NOT EXISTS show_score INTEGER DEFAULT NULL",
         "ALTER TABLE cbt_exam_subjects ADD COLUMN IF NOT EXISTS show_explanation INTEGER DEFAULT NULL",
+        # Relasi langsung daftar & jadwal pengawas ke paket ujian (cbt_exams.id)
+        "ALTER TABLE cbt_selected_supervisors ADD COLUMN IF NOT EXISTS exam_id INTEGER REFERENCES cbt_exams (id) ON DELETE CASCADE",
+        "ALTER TABLE cbt_supervisor_assignments ADD COLUMN IF NOT EXISTS exam_id INTEGER REFERENCES cbt_exams (id) ON DELETE CASCADE",
+        "ALTER TABLE cbt_backup_supervisors ADD COLUMN IF NOT EXISTS exam_id INTEGER REFERENCES cbt_exams (id) ON DELETE CASCADE",
+        "ALTER TABLE cbt_selected_supervisors DROP CONSTRAINT IF EXISTS cbt_selected_supervisors_teacher_id_key",
+        "ALTER TABLE cbt_supervisor_assignments DROP CONSTRAINT IF EXISTS cbt_supervisor_assignments_exam_date_room_name_session_name_key",
+        "ALTER TABLE cbt_backup_supervisors DROP CONSTRAINT IF EXISTS cbt_backup_supervisors_exam_date_session_name_teacher_name_key",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_selected_sup_exam_teacher ON cbt_selected_supervisors (exam_id, teacher_id)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_sup_assign_exam_slot ON cbt_supervisor_assignments (exam_id, exam_date, room_name, session_name)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_backup_sup_exam_slot ON cbt_backup_supervisors (exam_id, exam_date, session_name, teacher_name)",
+        "CREATE INDEX IF NOT EXISTS idx_selected_sup_exam ON cbt_selected_supervisors (exam_id)",
+        "CREATE INDEX IF NOT EXISTS idx_sup_assign_exam_date ON cbt_supervisor_assignments (exam_id, exam_date)",
+        "CREATE INDEX IF NOT EXISTS idx_backup_sup_exam_date ON cbt_backup_supervisors (exam_id, exam_date)",
+        "CREATE INDEX IF NOT EXISTS idx_sup_exclusions_exam ON cbt_supervisor_exclusions (exam_id)",
+        # Tracking kehadiran / login siswa untuk halaman Proktoring
+        "ALTER TABLE cbt_synced_students ADD COLUMN IF NOT EXISTS last_login_at TIMESTAMP",
+        "ALTER TABLE cbt_synced_students ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMP",
+        "ALTER TABLE cbt_synced_students ADD COLUMN IF NOT EXISTS last_ip TEXT",
+        "ALTER TABLE cbt_synced_students ADD COLUMN IF NOT EXISTS last_device_info TEXT",
+        "ALTER TABLE cbt_synced_students ADD COLUMN IF NOT EXISTS last_browser_info TEXT",
+        # Kebijakan whitelist browser resmi & wajib aplikasi mobile
+        "ALTER TABLE cbt_system_settings ADD COLUMN IF NOT EXISTS anticheat_strict_browser INTEGER DEFAULT 1",
+        "ALTER TABLE cbt_system_settings ADD COLUMN IF NOT EXISTS anticheat_require_mobile_app INTEGER DEFAULT 0",
     ]
 
     for stmt in ddl_statements:
         cursor.execute(stmt)
+
+    # Backfill baris legacy pengawas (jika ada yang exam_id IS NULL) ke paket ujian SAS terbaru
+    cursor.execute("""
+        SELECT id FROM cbt_exams
+        WHERE LOWER(COALESCE(exam_type, 'sas')) = 'sas'
+        ORDER BY CASE status WHEN 'active' THEN 1 WHEN 'draft' THEN 2 ELSE 3 END, id DESC
+        LIMIT 1
+    """)
+    default_sas_row = cursor.fetchone()
+    if default_sas_row:
+        default_exam_id = default_sas_row[0]
+        cursor.execute("UPDATE cbt_selected_supervisors SET exam_id = %s WHERE exam_id IS NULL", (default_exam_id,))
+        cursor.execute("UPDATE cbt_supervisor_assignments SET exam_id = %s WHERE exam_id IS NULL", (default_exam_id,))
+        cursor.execute("UPDATE cbt_backup_supervisors SET exam_id = %s WHERE exam_id IS NULL", (default_exam_id,))
 
     # Seed data default Ruangan & Sesi jika masih kosong
     cursor.execute("SELECT COUNT(*) FROM cbt_rooms")
@@ -647,6 +758,7 @@ DEFAULT_SYSTEM_SETTINGS = {
     "semester": "Genap",
     "default_duration_minutes": 90,
     "allow_dual_login": 1,
+    "strict_exam_card_login": 1,
     "show_score_after_submit": 1,
     "anticheat_enabled": 1,
     "anticheat_fullscreen": 1,
@@ -659,6 +771,8 @@ DEFAULT_SYSTEM_SETTINGS = {
     "anticheat_auto_lock": 1,
     "anticheat_max_violations": 3,
     "anticheat_time_away_seconds": 5,
+    "anticheat_strict_browser": 1,
+    "anticheat_require_mobile_app": 0,
     "siak_api_url": "http://127.0.0.1:5000",
     "siak_pg_host": "localhost",
     "siak_pg_port": 5432,
@@ -674,26 +788,97 @@ DEFAULT_SYSTEM_SETTINGS = {
 
 
 def get_system_settings(include_secrets: bool = False) -> dict:
-    """Membaca pengaturan sistem CBT dari PostgreSQL db_cbt dengan fallback nilai default yang aman."""
-    result = dict(DEFAULT_SYSTEM_SETTINGS)
+    """Membaca pengaturan sistem CBT dengan RAM cache (TTL 15s) agar tidak membuka koneksi DB berulang/nested."""
+    global _settings_cache_data, _settings_cache_ts
+    now = time.monotonic()
+
+    cached_full = None
+    with _settings_cache_lock:
+        if _settings_cache_data is not None and (now - _settings_cache_ts) < _SETTINGS_CACHE_TTL:
+            cached_full = dict(_settings_cache_data)
+
+    if cached_full is None:
+        result = dict(DEFAULT_SYSTEM_SETTINGS)
+        try:
+            conn = get_db()
+            try:
+                cur = conn.cursor()
+                cur.execute("SELECT * FROM cbt_system_settings WHERE id = 1")
+                row = cur.fetchone()
+            finally:
+                conn.close()
+            if row:
+                for k, v in dict(row).items():
+                    if v is not None:
+                        result[k] = v
+        except Exception as e:
+            print(f"Peringatan: Gagal membaca cbt_system_settings: {e}")
+
+        with _settings_cache_lock:
+            _settings_cache_data = dict(result)
+            _settings_cache_ts = now
+        cached_full = result
+
+    if not include_secrets:
+        cached_full["siak_pg_password_set"] = bool(cached_full.get("siak_pg_password"))
+        cached_full.pop("siak_pg_password", None)
+
+    return cached_full
+
+
+def record_student_presence(
+    student_id,
+    ip_address: str = None,
+    device_info: str = None,
+    browser_info: str = None,
+    is_login: bool = False,
+):
+    """
+    Mencatat waktu login & aktivitas terakhir siswa di portal CBT agar
+    halaman Proktoring dapat membedakan status 'Belum Login' vs 'Sudah Login (Belum Mengerjakan)'.
+    """
+    if not student_id:
+        return
+    try:
+        sid = int(student_id)
+    except Exception:
+        return
+    conn = None
     try:
         conn = get_db()
         cur = conn.cursor()
-        cur.execute("SELECT * FROM cbt_system_settings WHERE id = 1")
-        row = cur.fetchone()
-        conn.close()
-        if row:
-            for k, v in dict(row).items():
-                if v is not None:
-                    result[k] = v
+        if is_login:
+            cur.execute(
+                """
+                UPDATE cbt_synced_students
+                SET last_login_at = CURRENT_TIMESTAMP,
+                    last_seen_at = CURRENT_TIMESTAMP,
+                    last_ip = COALESCE(%s, last_ip),
+                    last_device_info = COALESCE(%s, last_device_info),
+                    last_browser_info = COALESCE(%s, last_browser_info)
+                WHERE id = %s
+                """,
+                (ip_address, device_info, browser_info, sid),
+            )
+        else:
+            cur.execute(
+                """
+                UPDATE cbt_synced_students
+                SET last_login_at = COALESCE(last_login_at, CURRENT_TIMESTAMP),
+                    last_seen_at = CURRENT_TIMESTAMP,
+                    last_ip = COALESCE(%s, last_ip),
+                    last_device_info = COALESCE(%s, last_device_info),
+                    last_browser_info = COALESCE(%s, last_browser_info)
+                WHERE id = %s
+                """,
+                (ip_address, device_info, browser_info, sid),
+            )
+        conn.commit()
     except Exception as e:
-        print(f"Peringatan: Gagal membaca cbt_system_settings: {e}")
-
-    if not include_secrets:
-        result["siak_pg_password_set"] = bool(result.get("siak_pg_password"))
-        result.pop("siak_pg_password", None)
-
-    return result
+        print(f"[PRESENCE] Gagal mencatat kehadiran siswa #{sid}: {e}")
+    finally:
+        if conn:
+            conn.close()
 
 
 if __name__ == "__main__":

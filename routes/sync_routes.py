@@ -273,7 +273,10 @@ def pull_data_from_siak(current_user: dict = Depends(get_current_user)):
         db.close()
 
 @router.get("/status")
-def get_sync_status():
+def get_sync_status(current_user: dict = Depends(get_current_user)):
+    role = str(current_user.get("role") or "").strip().lower()
+    if role not in ("admin", "superadmin", "administrator", "staff", "teacher", "guru"):
+        raise HTTPException(status_code=403, detail="Akses ditolak.")
     db = get_db()
     cursor = db.cursor()
 
@@ -308,7 +311,10 @@ def get_sync_status():
     }
 
 @router.get("/classes")
-def get_synced_classes():
+def get_synced_classes(current_user: dict = Depends(get_current_user)):
+    role = str(current_user.get("role") or "").strip().lower()
+    if role not in ("admin", "superadmin", "administrator", "staff", "teacher", "guru"):
+        raise HTTPException(status_code=403, detail="Akses ditolak.")
     db = get_db()
     cursor = db.cursor()
     cursor.execute("""
@@ -322,8 +328,11 @@ def get_synced_classes():
     return {"success": True, "classes": classes}
 
 @router.get("/teachers")
-def get_synced_teachers():
+def get_synced_teachers(current_user: dict = Depends(get_current_user)):
     """Mengambil seluruh daftar guru yang tersinkron dari SIAKAD untuk penugasan pembuat soal / pengawas"""
+    role = str(current_user.get("role") or "").strip().lower()
+    if role not in ("admin", "superadmin", "administrator", "staff", "teacher", "guru"):
+        raise HTTPException(status_code=403, detail="Akses ditolak.")
     db = get_db()
     cursor = db.cursor()
     cursor.execute("""
@@ -479,9 +488,14 @@ def get_my_teaching_classes(
     }
 
 def _resolve_user_student_access(cursor, current_user: Optional[dict]):
-    role = (current_user.get("role") or "").lower() if current_user else "admin"
+    role = (current_user.get("role") or "").lower() if current_user else ""
     is_admin = role in ("admin", "superadmin", "administrator", "staff")
     is_teacher = role in ("teacher", "guru")
+    if not (is_admin or is_teacher):
+        raise HTTPException(
+            status_code=403,
+            detail="Akses ditolak. Daftar peserta & sandi ujian hanya dapat diakses oleh Guru atau Administrator.",
+        )
 
     teacher_classes = []
     if is_teacher and current_user:
