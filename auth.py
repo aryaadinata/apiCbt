@@ -25,6 +25,11 @@ TRUSTED_PROXY_IPS = {
 }
 
 if SECRET_KEY == _DEFAULT_INSECURE_SECRET:
+    if APP_ENV in ("production", "prod"):
+        raise RuntimeError(
+            "[SECURITY ERROR] JWT_SECRET_KEY bawaan tidak boleh digunakan di mode produksi! "
+            "Set JWT_SECRET_KEY acak yang kuat di environment / apiCbt/.env."
+        )
     print("[SECURITY WARNING] apiCbt masih menggunakan JWT_SECRET_KEY bawaan. Segera set JWT_SECRET_KEY acak di apiCbt/.env!")
 
 ADMIN_ROLES = {"admin", "superadmin", "administrator", "staff"}
